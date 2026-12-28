@@ -43,6 +43,7 @@ const workspaceFiles = [
   "packages/terminal-ghostty/package.json",
   "packages/provider-core/package.json",
   "packages/provider-testing/package.json",
+  "packages/provider-minimax/package.json",
   "packages/provider-pi/package.json",
   "packages/provider-acp/package.json",
   "packages/provider-acp-registry/package.json",

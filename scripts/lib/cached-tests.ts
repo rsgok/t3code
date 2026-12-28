@@ -95,6 +95,7 @@ const rootConfigTestPackages = new Set([
   "packages/provider-kiro",
   "packages/provider-muse",
   "packages/provider-opencode",
+  "packages/provider-minimax",
   "packages/provider-pi",
   "packages/provider-testing",
   "packages/secret-provider-core",

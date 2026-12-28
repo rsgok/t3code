@@ -1,0 +1,89 @@
+import { assert, it } from "@effect/vitest";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Harness from "@t3tools/provider-testing/adapterHarness";
+import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
+import { makeMiniMaxAdapter } from "./adapter.ts";
+import { checkMiniMaxProviderStatus } from "./status.ts";
+
+const validEvent = Schema.is(ProviderAdapterEvent);
+// Send the first delta before acknowledging a prompt, exercising the response/event race.
+const source = String.raw`
+import {createInterface} from "node:readline";
+if(process.argv[2]==="--version"){console.log("t3-mcode 1");process.exit(0);}
+const send = value => console.log(JSON.stringify(value));
+for await(const line of createInterface({input:process.stdin})){
+ const r=JSON.parse(line);
+ const reply=data=>send({id:r.id,type:"response",success:true,data});
+ const frame=(type,fields)=>send({turnId:r.turnId,type,...fields});
+ if(r.type==="open"&&r.mode==="approval-required")reply({protocol:1});
+ else if(r.type==="thread")reply(r.sessionId??"native-session");
+ else if(r.type==="prompt"&&r.sessionId==="native-session"){
+   frame("delta",{itemId:"a",text:"hello"});
+   reply();
+   if(r.text==="approve")frame("request",{requestId:"p",tool:"bash",input:"echo hello"});
+   if(r.text==="complete"){
+     frame("message",{itemId:"a",text:"hello world"});
+     frame("terminal",{status:"succeeded",answer:"hello world"});
+   }
+ }else if(r.type==="reply"&&r.requestId==="p"){
+   reply();
+   frame("terminal",{status:r.approved?"succeeded":"failed",error:"denied"});
+ }else if(r.type==="abort"){
+   reply();frame("terminal",{status:"cancelled"});
+ }else send({type:"response",id:r.id,success:false,error:"unexpected request"});
+}
+`;
+const open = Effect.fn("MiniMaxTest.open")(function* () {
+  const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+  const env = yield* HostProcess.Environment;
+  const binaryPath = writeFakeCli({ directory, name: "t3-mcode", source });
+  const settings = { enabled: true, binaryPath, customModels: [] };
+  const status = yield* checkMiniMaxProviderStatus(settings, env);
+  assert.equal(status.status, "ready");
+  const adapter = yield* makeMiniMaxAdapter(ProviderInstanceId.make("minimax"), settings, env);
+  return yield* Harness.open(adapter, {
+    cwd: directory,
+    model: "default",
+    runtimeMode: "approval-required",
+  });
+});
+const layer = Harness.testLayer();
+it.live("initializes a T3 placeholder, resumes by native id and reconciles final text", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const previous = (yield* h.ensureThread()).currentProviderThread();
+    const thread = yield* h.ensureThread({
+      existingProviderThread: { ...previous, nativeThreadRef: null },
+    });
+    assert.equal(thread.currentProviderThread().id, previous.id);
+    assert.equal(thread.currentProviderThread().nativeThreadRef?.nativeId, "native-session");
+    yield* thread.resume();
+    const { terminal } = yield* thread.turn("complete");
+    assert.equal(terminal.status, "completed");
+    assert.equal(h.assistantText(), "hello world");
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+it.live("scopes approvals and interrupts to the active turn", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const thread = yield* h.ensureThread();
+    const first = yield* thread.startTurn("approve");
+    const request = yield* first.awaitRequest();
+    yield* first.respond({ requestId: request.id, decision: "decline" });
+    assert.equal((yield* first.awaitTerminal()).status, "failed");
+    const next = yield* thread.startTurn("wait");
+    yield* next.awaitStarted();
+    assert.isTrue(
+      yield* Effect.isFailure(first.respond({ requestId: request.id, decision: "accept" })),
+    );
+    yield* next.interrupt();
+    assert.equal((yield* next.awaitTerminal()).status, "interrupted");
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
