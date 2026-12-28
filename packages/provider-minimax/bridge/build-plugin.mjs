@@ -1,0 +1,40 @@
+// Local build policy for the pinned OSS sources. Keep the vendor CLI and files intact.
+import * as NodeFSP from "node:fs/promises";
+
+export const t3Plugin = {
+  name: "t3-runtime-policy",
+  setup(build) {
+    build.onLoad({ filter: /\/(llm-retry|embedded-host)\.ts$/ }, async ({ path }) => {
+      let edits;
+      if (path.endsWith("/agent-core/src/pi-turn-runner/llm-retry.ts")) {
+        // Keep retries inside the model's pre-commit boundary. Never replay a whole turn.
+        edits = [
+          [
+            "          cannotRecover ||",
+            "          (decision.kind === 'retry' && [400,401,403,404,422].includes(failure.normalized?.facts.httpStatus)) || cannotRecover ||",
+          ],
+          ["maxRetries: 10,", "maxRetries: 2,"],
+          ["baseDelayMs: 5_000,", "baseDelayMs: 800,"],
+          ["maxDelayMs: 30_000,", "maxDelayMs: 3_000,"],
+          ["maxRetryElapsedMs: 300_000,", "maxRetryElapsedMs: 12_000,"],
+        ];
+      } else if (path.endsWith("/tui/src/runtime/embedded-host.ts")) {
+        // Our distribution offers the runtime's open-source advisor on explicit opt-in.
+        // Respect config.yaml opt-out and leave account access and all other features alone.
+        edits = [
+          [
+            "advisor: isMcodeAdvisorAvailable(config.beta?.advisor, buildIdentity),",
+            "advisor: globalThis.__t3Advisor === true && config.beta?.advisor !== false,",
+          ],
+        ];
+      } else return;
+      let contents = await NodeFSP.readFile(path, "utf8");
+      for (const [before, after] of edits) {
+        if (contents.split(before).length !== 2)
+          throw new Error("MiniMax build source changed: " + before);
+        contents = contents.replace(before, after);
+      }
+      return { contents, loader: "ts" };
+    });
+  },
+};

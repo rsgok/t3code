@@ -11,7 +11,20 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { MiniMaxSettings } from "../settings.ts";
 
-const capabilities = createModelCapabilities({ optionDescriptors: [] });
+const capabilities = createModelCapabilities({
+  optionDescriptors: [
+    {
+      id: "mode",
+      label: "MiniMax Code mode",
+      type: "select",
+      currentValue: "code",
+      options: [
+        { id: "code", label: "Code", isDefault: true },
+        { id: "plan", label: "Plan" },
+      ],
+    },
+  ],
+});
 const snapshot = Effect.fn("MiniMax.snapshot")(function* (
   settings: MiniMaxSettings,
   installed: boolean,
@@ -22,9 +35,9 @@ const snapshot = Effect.fn("MiniMax.snapshot")(function* (
     checkedAt: DateTime.formatIso(yield* DateTime.now),
     presentation: {
       displayName: "MiniMax Code",
-      showInteractionModeToggle: false,
+      showInteractionModeToggle: true,
       supportedRuntimeModes: ["approval-required", "full-access"],
-      reportsContextWindow: false,
+      reportsContextWindow: true,
     },
     models: providerModelsFromSettings(
       [{ slug: "default", name: "MiniMax Code default", isCustom: false, capabilities }],
@@ -60,7 +73,7 @@ export const checkMiniMaxProviderStatus = Effect.fn("MiniMax.check")(function* (
       settings.binaryPath,
       ChildProcess.make(cmd.command, cmd.args, { env, extendEnv: false, shell: cmd.shell }),
     );
-    return result.code === 0 && /^t3-mcode 1\b/.test(result.stdout);
+    return result.code === 0 && /^t3-mcode 2\b/.test(result.stdout);
   }).pipe(
     Effect.scoped,
     Effect.timeout(5000),

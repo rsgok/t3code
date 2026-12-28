@@ -22,7 +22,7 @@ pnpm install --frozen-lockfile
 # Pin Node too. The desktop's PATH may select a different native sqlite ABI.
 cat > "$root/launch" <<LAUNCH
 #!/bin/sh
-if [ "\${1:-}" = --version ]; then echo "t3-mcode 1 ($revision)"; exit 0; fi
+if [ "\${1:-}" = --version ]; then echo "t3-mcode 2 ($revision)"; exit 0; fi
 case "\${1:-}" in
   login|provider) exec "$node" "$root/dist/cli.js" "\$@" ;;
 esac

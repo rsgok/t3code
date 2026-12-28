@@ -18,13 +18,21 @@ export const MiniMaxSettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "~/.local/bin/t3-mcode", clearWhenEmpty: "omit" },
       }),
     ),
+    advisorModel: Schema.optional(Schema.String).pipe(
+      Schema.annotateKey({
+        title: "Advisor model",
+        description:
+          "Optional MiniMax Code provider/model. The agent can send conversation context to this second model for advice. Leave empty to disable.",
+        providerSettingsForm: { placeholder: "provider/model", clearWhenEmpty: "omit" },
+      }),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
   {
-    order: ["binaryPath"],
+    order: ["binaryPath", "advisorModel"],
   },
 );
 export type MiniMaxSettings = typeof MiniMaxSettings.Type;

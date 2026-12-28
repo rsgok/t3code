@@ -11,7 +11,14 @@ import type {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import {
+  makeSubagentChildThread,
+  makeSubagentConversationArtifacts,
+} from "@t3tools/provider-core/server/subagentProjection";
+import {
+  isProviderNativeImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+} from "@t3tools/provider-core/server/attachmentPrompt";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { makeStdioRpc } from "@t3tools/provider-core/server/stdioRpc";
 import { AgentScope, createScopeStopper, trackAgentProcess } from "@t3tools/shared/AgentScope";
@@ -54,7 +61,7 @@ class Timeout extends Schema.TaggedError<Timeout>()("MiniMaxTimeout", {
   }
 }
 const connect = makeStdioRpc("t3-mcode", RpcError, Timeout);
-const isHello = Schema.is(Schema.Struct({ protocol: Schema.Literal(1) }));
+const isHello = Schema.is(Schema.Struct({ protocol: Schema.Literal(2) }));
 const optionalText = Schema.optional(Schema.String);
 const Tool = Schema.Struct({
   id: optionalText,
@@ -73,7 +80,33 @@ const Step = Schema.Struct({
     Schema.Array(Schema.Struct({ label: Schema.String, description: optionalText })),
   ),
 });
+const Task = Schema.Struct({
+  type: Schema.Literal("task"),
+  turnId: Schema.String,
+  taskId: Schema.String,
+  status: Schema.String,
+  child: optionalText,
+  title: Schema.String,
+  prompt: optionalText,
+  result: optionalText,
+});
 const Frame = Schema.Union([
+  Task,
+  Schema.Struct({ type: Schema.Literal("settled"), turnId: Schema.String, taskId: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("retry"),
+    turnId: Schema.String,
+    attempt: Schema.Number,
+    limit: Schema.Number,
+    delay: Schema.Number,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("usage"),
+    turnId: Schema.String,
+    usedTokens: Schema.Number,
+    maxTokens: Schema.optional(Schema.Number),
+    totalProcessedTokens: Schema.optional(Schema.Number),
+  }),
   Schema.Struct({
     type: Schema.Literals(["delta", "message"]),
     turnId: Schema.String,
@@ -97,6 +130,7 @@ const Frame = Schema.Union([
     type: Schema.Literal("terminal"),
     turnId: Schema.String,
     status: Schema.String,
+    plan: optionalText,
     answer: Schema.optional(Schema.NullOr(Schema.String)),
     error: optionalText,
   }),
@@ -152,10 +186,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
       input: Adapter.ProviderAdapterOpenSessionInput,
     ) {
       const { providerSessionId, runtimePolicy } = input;
-      if (
-        runtimePolicy.interactionMode === "plan" ||
-        !["approval-required", "full-access"].includes(runtimePolicy.runtimeMode)
-      )
+      if (!["approval-required", "full-access"].includes(runtimePolicy.runtimeMode))
         return yield* error("Unsupported MiniMax runtime policy");
       const scope = yield* Effect.scope;
       const cwd = runtimePolicy.cwd ?? host.paths.cwd;
@@ -194,7 +225,8 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           ),
           Effect.mapError((e) => error(e.message)),
         );
-      const hello = yield* rpc({ type: "open", mode: runtimePolicy.runtimeMode });
+      const advisor = settings.advisorModel?.trim() || undefined;
+      const hello = yield* rpc({ type: "open", mode: runtimePolicy.runtimeMode, advisor });
       if (!isHello(hello)) return yield* error("Unsupported MiniMax bridge version");
       const now = yield* DateTime.now;
       let session: OrchestrationV2ProviderSession = {
@@ -420,10 +452,285 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         });
         if (resolvedAt) t.pending.delete(p.request.id);
       });
+      // An outliving task retains its originating run until the native delivery
+      // turn (including the final assistant message) has drained.
+      const background = new Map<string, Turn>();
+      const taskEvent = Effect.fnUntraced(function* (
+        t: Turn,
+        f: typeof Task.Type,
+        at: DateTime.Utc,
+      ) {
+        const first = !background.has(f.taskId);
+        const running = f.status === "running";
+        const status = running
+          ? "running"
+          : f.status === "succeeded"
+            ? "completed"
+            : f.status === "canceled"
+              ? "interrupted"
+              : "failed";
+        if (first) {
+          if (![...background.values()].includes(t))
+            yield* emit({
+              type: "background_work.updated",
+              driver,
+              providerTurnId: t.entity.id,
+              pending: true,
+            });
+          background.set(f.taskId, t);
+        }
+        const baseThread = thread ?? t.input.providerThread;
+        const info = { driver, nativeItemId: t.nativeId + ":task:" + f.taskId };
+        const nodeId = ids.derive.nodeFromProviderItem(info);
+        const childThreadId = f.child
+          ? ids.derive.subagentThread({ driver, nativeThreadId: instanceId + ":" + f.child })
+          : undefined;
+        const pending = (baseThread.pendingBackgroundTasks ?? []).filter(
+          (task) => task.taskId !== f.taskId,
+        );
+        if (running)
+          pending.push(
+            childThreadId
+              ? {
+                  kind: "subagent",
+                  childThreadId,
+                  taskId: f.taskId,
+                  description: f.title,
+                  providerInstanceId: instanceId,
+                }
+              : { kind: "background_task", taskId: f.taskId, description: f.title },
+          );
+        thread = { ...baseThread, pendingBackgroundTasks: pending, updatedAt: at };
+        yield* emit({
+          type: "provider_thread.updated",
+          driver,
+          providerThread: thread,
+          pendingBackgroundWork: true,
+        });
+        const meta = item(t, "tool_call", "task:" + f.taskId, at);
+        meta.done = true;
+        const shared = {
+          ...common(t),
+          status,
+          startedAt: meta.startedAt,
+          completedAt: running ? null : at,
+          nativeItemRef: ref(f.child ?? f.taskId),
+        } as const;
+        const base = {
+          ...shared,
+          id: ids.derive.turnItemFromProviderItem(info),
+          nodeId,
+          ordinal: meta.ordinal,
+          parentItemId: null,
+          updatedAt: at,
+          title: f.title,
+        };
+        const node = {
+          ...shared,
+          id: nodeId,
+          rootNodeId: t.input.rootNodeId,
+          parentNodeId: t.input.rootNodeId,
+          countsForRun: false,
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+        };
+        if (childThreadId) {
+          const prompt = f.prompt || f.title;
+          const childRoot = ids.derive.nodeFromProviderItem({
+            driver,
+            nativeItemId: info.nativeItemId + ":root",
+          });
+          if (first)
+            yield* emit({
+              type: "app_thread.created",
+              driver,
+              runId: t.input.runId,
+              createOnly: true,
+              appThread: makeSubagentChildThread({
+                parentThread: t.input.appThread,
+                childThreadId,
+                parentNodeId: nodeId,
+                activeProviderThreadId: null,
+                providerInstanceId: instanceId,
+                modelSelection: t.input.modelSelection,
+                title: f.title,
+                now: at,
+                createdBy: "agent",
+                creationSource: "provider",
+              }),
+            });
+          const sub = {
+            origin: "provider_native" as const,
+            driver,
+            providerInstanceId: instanceId,
+            childThreadId,
+            prompt,
+            result: f.result ?? null,
+          };
+          yield* emit({ type: "node.updated", driver, node: { ...node, kind: "subagent" } });
+          yield* emit({
+            type: "subagent.updated",
+            driver,
+            subagent: {
+              ...sub,
+              id: nodeId,
+              threadId: t.input.threadId,
+              runId: t.input.runId,
+              parentNodeId: t.input.rootNodeId,
+              createdBy: "agent",
+              providerThreadId: null,
+              nativeTaskRef: shared.nativeItemRef,
+              title: f.title,
+              model: null,
+              status,
+              startedAt: meta.startedAt,
+              completedAt: shared.completedAt,
+              updatedAt: at,
+            },
+          });
+          yield* emit({
+            type: "node.updated",
+            driver,
+            node: {
+              ...node,
+              id: childRoot,
+              kind: "root_turn",
+              rootNodeId: childRoot,
+              parentNodeId: null,
+              threadId: childThreadId,
+              runId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+            },
+          });
+          yield* emit({
+            type: "turn_item.updated",
+            driver,
+            turnItem: { ...base, ...sub, type: "subagent", subagentId: nodeId },
+          });
+          for (const role of ["user", "assistant"] as const) {
+            const text = role === "user" ? (first ? prompt : undefined) : f.result;
+            if (!text) continue;
+            const key = { driver, nativeItemId: info.nativeItemId + ":" + role };
+            const artifacts = makeSubagentConversationArtifacts({
+              senderThreadId: t.input.threadId,
+              messageId: ids.derive.messageFromProviderItem(key),
+              turnItemId: ids.derive.turnItemFromProviderItem(key),
+              threadId: childThreadId,
+              rootNodeId: childRoot,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: ref(key.nativeItemId),
+              role,
+              text,
+              ordinal: role === "user" ? 100 : 101,
+              now: at,
+            });
+            yield* emit({ type: "message.updated", driver, message: artifacts.message });
+            yield* emit({ type: "turn_item.updated", driver, turnItem: artifacts.turnItem });
+          }
+        } else {
+          yield* emit({ type: "node.updated", driver, node: { ...node, kind: "tool_call" } });
+          yield* emit({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...base,
+              type: "dynamic_tool",
+              toolName: "background_task",
+              input: { taskId: f.taskId },
+              output: f.result ?? status,
+            },
+          });
+        }
+        if (!running)
+          yield* emit({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...base,
+              id: ids.derive.turnItemFromProviderItem({
+                driver,
+                nativeItemId: info.nativeItemId + ":notice",
+              }),
+              ordinal: ++t.ordinal,
+              type: "system_notice",
+              message: f.title + " · " + status + (f.result ? "\n" + f.result.slice(0, 512) : ""),
+            },
+          });
+      });
       const handle = Effect.fnUntraced(function* (frame: typeof Frame.Type) {
-        const t = active;
-        if (!t || frame.turnId !== t.nativeId) return;
+        const t =
+          active?.nativeId === frame.turnId
+            ? active
+            : [...background.values()].find((value) => value.nativeId === frame.turnId);
+        if (!t) return;
         const at = yield* DateTime.now;
+        if (frame.type === "task") return yield* taskEvent(t, frame, at);
+        if (frame.type === "settled") {
+          if (background.get(frame.taskId) !== t) return;
+          background.delete(frame.taskId);
+          if (![...background.values()].includes(t))
+            yield* emit({
+              type: "background_work.updated",
+              driver,
+              providerTurnId: t.entity.id,
+              pending: false,
+            });
+          return;
+        }
+        if (frame.type === "usage") {
+          const { usedTokens, maxTokens, totalProcessedTokens } = frame;
+          t.entity = {
+            ...t.entity,
+            tokenUsage: {
+              usedTokens,
+              ...(maxTokens ? { maxTokens } : {}),
+              updatedAt: DateTime.formatIso(at),
+            },
+          };
+          yield* emit({
+            type: "provider_turn.updated",
+            driver,
+            threadId: t.input.threadId,
+            providerTurn: t.entity,
+          });
+          thread = {
+            ...(thread ?? t.input.providerThread),
+            contextUsage: {
+              usedTokens,
+              ...(maxTokens ? { maxTokens } : {}),
+              ...(totalProcessedTokens !== undefined ? { totalProcessedTokens } : {}),
+            },
+            updatedAt: at,
+          };
+          yield* emit({ type: "provider_thread.updated", driver, providerThread: thread });
+          return;
+        }
+        if (frame.type === "retry") {
+          const key = { driver, nativeItemId: t.nativeId + ":retry:" + t.ordinal };
+          yield* emit({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...common(t),
+              nodeId: t.input.rootNodeId,
+              id: ids.derive.turnItemFromProviderItem(key),
+              parentItemId: null,
+              ordinal: ++t.ordinal,
+              status: "completed",
+              nativeItemRef: ref(key.nativeItemId),
+              startedAt: at,
+              updatedAt: at,
+              completedAt: at,
+              title: null,
+              type: "system_notice",
+              message:
+                "MiniMax retry " + frame.attempt + "/" + frame.limit + " in " + frame.delay + " ms",
+            },
+          });
+          return;
+        }
         if (frame.type === "request") {
           const nativeRequestId = frame.requestId;
           const requestId = yield* ids.allocate.runtimeRequest({
@@ -507,6 +814,67 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           return;
         }
         if (frame.type === "terminal") {
+          if (t !== active) return;
+          if (frame.status === "succeeded" && frame.plan?.trim()) {
+            const key = { driver, nativeItemId: t.nativeId + ":plan" };
+            const nodeId = ids.derive.nodeFromProviderItem(key);
+            const planId = yield* ids.allocate.plan({
+              driver,
+              threadId: t.input.threadId,
+              runId: t.input.runId,
+            });
+            const base = {
+              ...common(t),
+              nativeItemRef: ref(key.nativeItemId),
+              status: "completed" as const,
+              startedAt: at,
+              completedAt: at,
+            };
+            yield* emit({
+              type: "node.updated",
+              driver,
+              node: {
+                ...base,
+                id: nodeId,
+                kind: "plan",
+                rootNodeId: t.input.rootNodeId,
+                parentNodeId: t.input.rootNodeId,
+                countsForRun: false,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+              },
+            });
+            yield* emit({
+              type: "plan.updated",
+              driver,
+              plan: {
+                id: planId,
+                threadId: t.input.threadId,
+                runId: t.input.runId,
+                nodeId,
+                kind: "proposed_plan",
+                status: "active",
+                markdown: frame.plan,
+              },
+            });
+            yield* emit({
+              type: "turn_item.updated",
+              driver,
+              turnItem: {
+                ...base,
+                id: ids.derive.turnItemFromProviderItem(key),
+                nodeId,
+                parentItemId: null,
+                ordinal: ++t.ordinal,
+                title: null,
+                updatedAt: at,
+                type: "proposed_plan",
+                planId,
+                markdown: frame.plan,
+                streaming: false,
+              },
+            });
+          }
           const status =
             frame.status === "cancelled"
               ? "interrupted"
@@ -527,7 +895,11 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
                   class: "provider_error" as const,
                   message: (frame.error?.trim() || "MiniMax Code failed").slice(0, 4096),
                   code: null,
-                  retryable: null,
+                  retryable: /timeout|overload|network|rate.limit|429|5\d\d/i.test(
+                    frame.error ?? "",
+                  )
+                    ? true
+                    : null,
                 }
               : null;
           t.entity = { ...t.entity, status, completedAt: at };
@@ -584,13 +956,30 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         Effect.catch((e) => Queue.fail(events, error(e.message))),
         Effect.forkIn(scope),
       );
-      const prompt = (message: Adapter.ProviderAdapterTurnInput["message"]) =>
-        providerMessageTextWithAttachmentPaths({
+      const prompt = Effect.fnUntraced(function* (
+        message: Adapter.ProviderAdapterTurnInput["message"],
+      ) {
+        const attachments = [];
+        for (const file of message.attachments) {
+          if (!isProviderNativeImageAttachment(file)) continue;
+          const filePath = host.resolveAttachmentPath(file);
+          if (!filePath) return yield* error("MiniMax image unavailable: " + file.name);
+          attachments.push({
+            type: "image",
+            fileName: file.name,
+            filePath,
+            mimeType: file.mimeType,
+            sizeBytes: file.sizeBytes,
+          });
+        }
+        const text = yield* providerMessageTextWithAttachmentPaths({
           text: message.text,
-          attachments: message.attachments,
+          attachments: message.attachments.filter((file) => !isProviderNativeImageAttachment(file)),
           resolveAttachmentPath: host.resolveAttachmentPath,
           resolveExtractedTextPath: host.resolveExtractedTextPath,
         });
+        return { text, ...(attachments.length ? { attachments } : {}) };
+      });
       const runtime: Adapter.ProviderAdapterSessionRuntime = {
         driver,
         instanceId,
@@ -601,6 +990,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         events: Stream.fromQueue(events),
         canResumeAfterRestart: true,
         backgroundTasksEndWithProcess: true,
+        hasPendingBackgroundWork: Effect.sync(() => background.size > 0),
         ensureThread: (opts) => serial(register(opts)),
         resumeThread: (opts) =>
           serial(
@@ -619,11 +1009,10 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
                 active ||
                 !sessionId ||
                 opts.providerThread.id !== thread?.id ||
-                opts.runtimePolicy.runtimeMode !== runtimePolicy.runtimeMode ||
-                opts.runtimePolicy.interactionMode === "plan"
+                opts.runtimePolicy.runtimeMode !== runtimePolicy.runtimeMode
               )
                 return yield* error("No matching idle MiniMax session");
-              const text = yield* prompt(opts.message);
+              const content = yield* prompt(opts.message);
               const nativeId = "turn_" + (yield* secureRandom.uuidV7());
               const at = yield* DateTime.now;
               const entity: OrchestrationV2ProviderTurn = {
@@ -643,7 +1032,14 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
                 type: "prompt",
                 sessionId,
                 turnId: nativeId,
-                text,
+                ...content,
+                advisor,
+                plan:
+                  opts.runtimePolicy.interactionMode === "plan" ||
+                  opts.modelSelection.options?.some(
+                    (o) => o.id === "mode" && o.value === "plan",
+                  ) === true ||
+                  /^\s*\/plan(?:\s|$)/i.test(opts.message.text),
                 model: opts.modelSelection.model,
               }).pipe(Effect.onInterrupt(() => connection.terminate));
               active = {
@@ -665,7 +1061,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
               yield* rpc({
                 type: "steer",
                 turnId: active.nativeId,
-                text: yield* prompt(opts.message),
+                ...(yield* prompt(opts.message)),
               });
               yield* emit({
                 type: "steer.updated",

@@ -14,22 +14,38 @@ const validEvent = Schema.is(ProviderAdapterEvent);
 // Send the first delta before acknowledging a prompt, exercising the response/event race.
 const source = String.raw`
 import {createInterface} from "node:readline";
-if(process.argv[2]==="--version"){console.log("t3-mcode 1");process.exit(0);}
+if(process.argv[2]==="--version"){console.log("t3-mcode 2");process.exit(0);}
 const send = value => console.log(JSON.stringify(value));
 for await(const line of createInterface({input:process.stdin})){
  const r=JSON.parse(line);
  const reply=data=>send({id:r.id,type:"response",success:true,data});
  const frame=(type,fields)=>send({turnId:r.turnId,type,...fields});
- if(r.type==="open"&&r.mode==="approval-required")reply({protocol:1});
+ if(r.type==="open"&&r.mode==="approval-required")reply({protocol:2});
  else if(r.type==="thread")reply(r.sessionId??"native-session");
  else if(r.type==="prompt"&&r.sessionId==="native-session"){
    frame("delta",{itemId:"a",text:"hello"});
    reply();
+   if(r.text==="question")frame("request",{requestId:"color",steps:[{id:"choice",selectionMode:1,question:"Pick colors",options:[{label:"Blue"},{label:"Red"}]}]});
+   if(r.text==="plan"&&r.plan){
+     frame("usage",{usedTokens:43,maxTokens:512000,totalProcessedTokens:600});
+     frame("terminal",{status:"succeeded",plan:"# Design"});
+   }
+   if(r.text==="worker"){
+     const worker={taskId:"task1",child:"native-child",prompt:"Inspect",title:"Worker"};
+     frame("task",{...worker,status:"running"});
+     frame("terminal",{status:"succeeded"});
+     frame("task",{...worker,status:"succeeded",result:"file read"});
+     frame("settled",{taskId:"task1"});
+   }
    if(r.text==="approve")frame("request",{requestId:"p",tool:"bash",input:"echo hello"});
    if(r.text==="complete"){
      frame("message",{itemId:"a",text:"hello world"});
      frame("terminal",{status:"succeeded",answer:"hello world"});
    }
+ }else if(r.type==="reply"&&r.requestId==="color"){
+   reply();
+   frame("message",{itemId:"continued",text:r.answers.choice.join(",")});
+   frame("terminal",{status:"succeeded"});
  }else if(r.type==="reply"&&r.requestId==="p"){
    reply();
    frame("terminal",{status:r.approved?"succeeded":"failed",error:"denied"});
@@ -84,6 +100,73 @@ it.live("scopes approvals and interrupts to the active turn", () =>
     );
     yield* next.interrupt();
     assert.equal((yield* next.awaitTerminal()).status, "interrupted");
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("completes a questionnaire continuation in the original T3 turn", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const thread = yield* h.ensureThread();
+    const turn = yield* thread.startTurn("question");
+    const req = yield* turn.awaitRequest();
+    assert.equal(req.kind, "user_input");
+    yield* turn.respond({ requestId: req.id, answers: { choice: ["Blue", "Red"] } });
+    assert.equal((yield* turn.awaitTerminal()).status, "completed");
+    assert.include(h.assistantText(turn), "Blue,Red");
+    assert.deepEqual(
+      h.eventsOf("runtime_request.updated").map((e) => e.runtimeRequest.status),
+      ["pending", "resolved"],
+    );
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+it.live("projects a plan and separates window use from cumulative tokens", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const t = yield* h.ensureThread();
+    yield* t.turn("plan", { runtimePolicy: { interactionMode: "plan" } });
+    const plan = h.eventsOf("plan.updated")[0]?.plan;
+    assert.isTrue(plan?.kind === "proposed_plan" && plan.markdown === "# Design");
+    assert.equal(
+      h.eventsOf("provider_turn.updated").at(-1)?.providerTurn.tokenUsage?.usedTokens,
+      43,
+    );
+    assert.equal(
+      h.eventsOf("provider_thread.updated").at(-1)?.providerThread.contextUsage
+        ?.totalProcessedTokens,
+      600,
+    );
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+it.live("keeps a worker's child transcript and notification after its parent completes", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const t = yield* h.ensureThread();
+    yield* t.turn("worker");
+    // The next RPC drains frames sent after the previous terminal.
+    yield* t.turn("complete");
+    const child = h.eventsOf("app_thread.created")[0]?.appThread.id;
+    assert.isDefined(child);
+    assert.deepEqual(
+      h
+        .eventsOf("message.updated")
+        .filter((e) => e.message.threadId === child)
+        .map((e) => e.message.text),
+      ["Inspect", "file read"],
+    );
+    assert.deepEqual(
+      h.eventsOf("background_work.updated").map((e) => e.pending),
+      [true, false],
+    );
+    assert.isTrue(
+      h
+        .eventsOf("turn_item.updated")
+        .some(
+          (e) => e.turnItem.type === "system_notice" && e.turnItem.message.includes("file read"),
+        ),
+    );
     assert.isTrue(h.events().every((e) => validEvent(e)));
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
