@@ -663,6 +663,11 @@ function UsageOverview({
   // Copy the primitive; JSX reads of loading.partial would merge all derivations into one compiler cache
   // scope.
   const loadingPartial = loading.partial === true;
+  const allUnpriced = merged.costQuality.unpricedShare === 1;
+  const chartMetric = allUnpriced ? "tokens" : metric;
+  const pricedProviders = new Set(
+    merged.models.filter((model) => !isModelCostUnknown(model)).map((model) => model.provider),
+  );
   const unpricedShare = formatPercent(merged.costQuality.unpricedShare, undefined, locale);
   const loadingProviders = new Set(
     PROVIDER_ORDER.filter((provider) => loading.everyProvider || loading.providers.has(provider)),
@@ -715,7 +720,9 @@ function UsageOverview({
               )}
             >
               {metric === "cost"
-                ? formatUsd(merged.costUsd, locale)
+                ? allUnpriced
+                  ? gt`Unpriced`
+                  : formatUsd(merged.costUsd, locale)
                 : formatTokens(merged.totalTokens, locale)}
             </p>
             <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
@@ -761,7 +768,10 @@ function UsageOverview({
 
           {rankedProviders.map((provider) => {
             const totals = merged.providers.find((entry) => entry.provider === provider);
-            const share = metric === "cost" ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
+            const unpriced = (totals?.records ?? 0) > 0 && !pricedProviders.has(provider);
+            const share =
+              metric === "cost" && !unpriced ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
+            const providerCost = unpriced ? gt`Unpriced` : formatUsd(totals?.costUsd ?? 0, locale);
             const providerSessions = totals?.sessions ?? 0;
             const formatted = formatCount(providerSessions, locale);
             const sessionLabel = gt`${plural(
@@ -804,7 +814,7 @@ function UsageOverview({
                     {awaitingData
                       ? "-"
                       : metric === "cost"
-                        ? formatUsd(totals?.costUsd ?? 0, locale)
+                        ? providerCost
                         : formatTokens(totals?.totalTokens ?? 0, locale)}
                   </dd>
                 </dl>
@@ -815,7 +825,7 @@ function UsageOverview({
                     awaitingData && "invisible",
                   )}
                 >
-                  {metric === "cost"
+                  {metric === "cost" && !unpriced
                     ? gt`${{ share: formatPercent(share, undefined, locale) }} of cost · ${{ tokens: formatTokens(totals?.totalTokens ?? 0, locale) }} ${plural(
                         { n: Math.round(totals?.totalTokens ?? 0) },
                         {
@@ -823,7 +833,7 @@ function UsageOverview({
                           other: "tokens",
                         },
                       )}`
-                    : gt`${{ share: formatPercent(share, undefined, locale) }} of tokens · ${{ cost: formatUsd(totals?.costUsd ?? 0, locale) }}`}
+                    : gt`${{ share: formatPercent(share, undefined, locale) }} of tokens · ${{ cost: providerCost }}`}
                 </p>
               </div>
             );
@@ -833,10 +843,10 @@ function UsageOverview({
         <div className="flex min-w-0 flex-col gap-3">
           <h2 className="text-sm font-medium text-foreground">
             {shownHourly
-              ? metric === "tokens"
+              ? chartMetric === "tokens"
                 ? gt`Hourly processed tokens`
                 : gt`Hourly cost`
-              : metric === "tokens"
+              : chartMetric === "tokens"
                 ? gt`Daily processed tokens`
                 : gt`Daily cost`}
           </h2>
@@ -847,7 +857,7 @@ function UsageOverview({
             daily={merged.daily}
             hours={hours}
             hourly={merged.hourly}
-            metric={metric}
+            metric={chartMetric}
             referenceTime={shownWindow.untilTime}
             resolution={shownHourly ? "hour" : "day"}
             timeZone={shownWindow.timeZone}
@@ -1092,7 +1102,9 @@ function UsageOverview({
                             figureClass(loadingProviders.has(provider)),
                           )}
                         >
-                          {formatUsd(period.byProvider.get(provider)?.costUsd ?? 0, locale)}
+                          {!pricedProviders.has(provider) && period.byProvider.has(provider)
+                            ? gt`Unpriced`
+                            : formatUsd(period.byProvider.get(provider)?.costUsd ?? 0, locale)}
                         </td>
                       ))}
                       <td
@@ -1101,7 +1113,7 @@ function UsageOverview({
                           figureClass(loadingPartial),
                         )}
                       >
-                        {formatUsd(period.costUsd, locale)}
+                        {allUnpriced ? gt`Unpriced` : formatUsd(period.costUsd, locale)}
                       </td>
                       <td
                         className={cn(

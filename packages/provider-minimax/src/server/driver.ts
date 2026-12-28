@@ -26,6 +26,7 @@ import {
 
 import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import { miniMaxUsageReader, type MiniMaxUsageEnv } from "./usage.ts";
 import type { MiniMaxAdapterDriverEnv } from "./adapter.ts";
 import { MiniMaxProviderCapabilities } from "./capabilities.ts";
 import {
@@ -46,12 +47,13 @@ export type MiniMaxDriverEnv =
   | ChildProcessSpawner.ChildProcessSpawner
   | ProviderHost.ProviderHost;
 
-export const MiniMaxDriver: ProviderDriver<MiniMaxSettings, MiniMaxDriverEnv> = {
+export const MiniMaxDriver: ProviderDriver<MiniMaxSettings, MiniMaxDriverEnv, MiniMaxUsageEnv> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "MiniMax Code",
     supportsMultipleInstances: true,
   },
+  usage: miniMaxUsageReader,
   configSchema: MiniMaxSettings,
   defaultConfig: (): MiniMaxSettings => decodeMiniMaxSettings({}),
   create: Effect.fn("MiniMaxDriver.create")(function* ({

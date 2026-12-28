@@ -636,11 +636,7 @@ export function ProviderInstanceDetail({
           <SettingsRow
             title={
               <>
-                {instance.driver === "minimax" ? (
-                  <T>Show Token Plan limits</T>
-                ) : (
-                  <T>Show in Usage</T>
-                )}
+                <T>Show in Usage</T>
                 <SaveMark status={usageSave.status} />
               </>
             }

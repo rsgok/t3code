@@ -41,6 +41,11 @@ export const PROVIDER_PRESENTATION = {
     color: "#8c7bd1",
     driverKind: ProviderDriverKind.make("antigravity"),
   },
+  minimax: {
+    label: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("minimax")] ?? "MiniMax",
+    color: "#de355f",
+    driverKind: ProviderDriverKind.make("minimax"),
+  },
   pi: {
     label: "Pi",
     color: "#4d9f8a",

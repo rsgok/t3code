@@ -103,12 +103,11 @@ export function usageAccessReadsLabel(driver: string, resolve: M = mSource): str
   switch (driver) {
     case "claudeAgent":
     case "grok":
+    case "minimax":
     case "antigravity":
       return resolve(msg("Session history and sign-in"));
     case "opencode":
       return resolve(msg("Usage database and Go key"));
-    case "minimax":
-      return resolve(msg("Token Plan limits"));
     case "cursor":
       return resolve(msg("Account usage from Grok Build"));
     default:
@@ -121,12 +120,11 @@ export function usageAccessReadsSentence(driver: string, resolve: M = mSource): 
   switch (driver) {
     case "claudeAgent":
     case "grok":
+    case "minimax":
     case "antigravity":
       return resolve(msg("Counts its session history, and uses its sign-in to check limits."));
     case "opencode":
       return resolve(msg("Counts its usage history, and uses its Go key to check limits."));
-    case "minimax":
-      return resolve(msg("Uses your MiniMax sign-in to check Token Plan limits and reset times."));
     case "cursor":
       return resolve(msg("Gets your usage and limits from Grok Build."));
     case "codex":

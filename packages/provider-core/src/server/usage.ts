@@ -88,6 +88,8 @@ export interface ProviderUsageInstance<Config> {
 }
 
 export interface ProviderUsageScan {
+  /** Keep only native sessions associated with a T3 thread or run attempt. */
+  readonly t3Only?: boolean;
   readonly dir: string;
   readonly volumeId?: string;
   readonly hostId?: string;

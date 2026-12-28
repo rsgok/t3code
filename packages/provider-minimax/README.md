@@ -37,7 +37,7 @@ The T3 server keeps its own thread credentials, checks publication permissions a
 - Update the launcher and server together for protocol 4. Bulk history import remains unavailable.
 - Select an explicit model for its supported thinking levels and context windows. Higher-usage choices are marked. Under **Supervised**, use **Supervised policy** to choose Ask, Auto or the provider default for the next prompt. Full access takes precedence.
 - MiniMax write/edit, foreground Bash and TodoWrite tools populate native T3 diffs, command output and task progress. Running commands show the last 64 KiB of text. Type `/` or `$` to search workspace skills. Selecting a skill asks the agent to load it with MiniMax's own skill tool.
-- Enable **Show Token Plan limits** in the provider settings for quota bars and reset times. An explicit `/usage` also checks the account. Custom API providers may not report limits.
+- Enable **Show in Usage** in the provider settings for cost, tokens and available Token Plan limits. An explicit `/usage` also checks the account. Custom API providers may not report limits.
 - MiniMax can generate commit messages, PR descriptions, branch names, thread titles, review guides and transcript cleanups using tool-free completions. Review guides receive a read-only Git log, stat and patch against the base commit, with a 4 MiB limit per Git command. These requests use the selected model and may incur usage.
 - The installer is separate from the desktop bundle. On a remote T3 environment install the bridge on the host running the T3 server.
 
@@ -57,3 +57,11 @@ Type `/mm` for help. Prefix any MiniMax command with `/mm ` if the client reserv
 | Models and quota | Select an enabled model in the picker or inspect `/models`. `/usage` and `t3-mcode --usage` request plan information on demand. Only subscribed accounts with available quota data show remaining amounts and resets.                                                                                                                 |
 | Memory           | Enable **Memory** to allow the configured native memory policy and explicit project notes. Use `/memory add text`, `/memory list` and `/memory forget ID`. Notes live under the MiniMax data directory keyed by the real workspace path and accompany future ordinary prompts. Forgetting a note leaves earlier conversations intact. |
 | Bunny            | Enable **Bunny coordinator**, then use `/bunny prompt`, `/bunny tasks` or `/bunny artifacts`. Bunny uses its own shared root and workspace across projects in this MiniMax profile. Use a separate profile for isolation.                                                                                                             |
+
+## Usage history
+
+**Show in Usage** allows T3 to read the selected MiniMax profile's local token ledger. The reader opens `v2/sqlite/runtime-state.sqlite` read-only and selects usage fields only. It follows `MINIMAX_DATA_DIR`, `MAVIS_DATA_DIR` or `MINIMAX_PROFILE`. Dates and history retention use the normal Usage settings. No active Token Plan is required for Cost or Tokens.
+
+By default the profile includes sessions from other MiniMax clients. Enable **Only count T3 Code sessions** to limit both metrics to session IDs linked to T3 threads or their run attempts. This is session attribution. A session used in both apps counts in full. Sessions without a T3 reference are excluded in this mode. If multiple allowed instances point to the same profile, an all-sessions instance includes the whole profile. Copies of the same ledger rows count once.
+
+The Model breakdown keeps each full route, including `custom_provider:relay/model`. Positive recorded costs take precedence over model estimates. A missing or zero amount falls back to T3's model price table because MiniMax writes zero for unknown prices. Use **Set price** on a model to explicitly override its price in USD per million tokens. Without a known price, tokens still count and the model is marked **Unpriced**. The API estimate does not represent a subscription charge.

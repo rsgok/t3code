@@ -126,9 +126,10 @@ const scanReaders = BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
   driver.usage?.kind === "scan" ? [{ driver, reader: driver.usage }] : [],
 );
 
-const readersByDriver = new Map<string, (typeof transcriptReaders)[number]["reader"]>(
-  transcriptReaders.map(({ driver, reader }) => [driver.driverKind, reader]),
-);
+const readersByDriver = new Map<
+  string,
+  (typeof transcriptReaders)[number]["reader"] | (typeof scanReaders)[number]["reader"]
+>([...transcriptReaders, ...scanReaders].map(({ driver, reader }) => [driver.driverKind, reader]));
 
 const providerRateModels = new Map(
   BUILT_IN_USAGE_DRIVERS.flatMap(({ usage }) =>
@@ -395,7 +396,7 @@ export const make = Effect.gen(function* () {
       for (const { sessionId, driver } of rows) {
         t3Sessions.add(sessionId);
         const reader = driver === null ? undefined : readersByDriver.get(driver);
-        const recordedId = reader?.sessionIdOf?.(sessionId);
+        const recordedId = reader?.kind === "scan" ? sessionId : reader?.sessionIdOf?.(sessionId);
         if (reader === undefined || recordedId === undefined) continue;
         const ids = t3ProviderSessions.get(reader.provider);
         if (ids === undefined) t3ProviderSessions.set(reader.provider, new Set([recordedId]));
@@ -1160,6 +1161,9 @@ export const make = Effect.gen(function* () {
     "XDG_DATA_HOME",
     "ANTIGRAVITY_DATA_DIR",
     "MUSE_HOME",
+    "MINIMAX_DATA_DIR",
+    "MAVIS_DATA_DIR",
+    "MINIMAX_PROFILE",
   ]);
 
   const persistedSummarySettings = (settings: ServerSettingsValue) => ({
@@ -1175,6 +1179,12 @@ export const make = Effect.gen(function* () {
         const normalizeEnvName = (name: string) =>
           hostPlatform === "win32" ? name.toUpperCase() : name;
         const safeEnvMap = new Map<string, string | null>();
+        if (instance.driver === "minimax") {
+          for (const key of ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MINIMAX_PROFILE", "HOME"]) {
+            const value = hostEnvironment[key];
+            if (value) safeEnvMap.set(key, "sha256:" + hashCacheDiscriminator(value));
+          }
+        }
         if (instance.driver === "githubCopilot" && hostEnvironment.COPILOT_HOME) {
           safeEnvMap.set(
             "COPILOT_HOME",
@@ -1221,6 +1231,7 @@ export const make = Effect.gen(function* () {
           typeof instanceConfig?.["setupMode"] === "string" ? instanceConfig["setupMode"] : null,
           typeof instanceConfig?.["homePath"] === "string" ? instanceConfig["homePath"] : null,
           typeof instanceConfig?.["binaryPath"] === "string" ? instanceConfig["binaryPath"] : null,
+          instance.driver === "minimax" && instanceConfig?.["usageT3Only"] === true,
           piSessionDir,
           cursorAccountDiscriminator,
           safeEnv,
@@ -1613,6 +1624,7 @@ export const make = Effect.gen(function* () {
   }
 
   interface ScannedDir {
+    readonly t3Only?: boolean;
     readonly provider: UsageProviderKind;
     readonly dir: string;
     readonly volumeId: string;
@@ -2141,8 +2153,12 @@ export const make = Effect.gen(function* () {
       readonly preFiltered: boolean;
     }
 
+    const t3SessionOptions = yield* readT3Sessions;
+    const scopedSessions =
+      "t3ProviderSessions" in t3SessionOptions ? t3SessionOptions.t3ProviderSessions : undefined;
     const filesByDir: DirFileEntry[][] = scannedDirs.map(
-      ({ provider, dir, transcriptDirs, files }) => {
+      ({ provider, dir, transcriptDirs, files, t3Only }) => {
+        const allowedSessions = t3Only ? scopedSessions?.get(provider) : undefined;
         const retainedFiles: ScannedFile[] = [...(files ?? [])];
         if (transcriptFormats.has(provider)) {
           const livePaths = new Set(retainedFiles.map((file) => file.path));
@@ -2196,7 +2212,9 @@ export const make = Effect.gen(function* () {
             file.cached && getFileMeta(file.cached).allHaveDedupeKey
               ? file.records
               : file.records.filter(
-                  (record) => record.dedupeKey !== null || inWindow(record.timestampMs),
+                  (record) =>
+                    (!t3Only || allowedSessions?.has(record.sessionId) === true) &&
+                    (record.dedupeKey !== null || inWindow(record.timestampMs)),
                 );
           const malformedRecords =
             file.malformedRecords.length === 0 ? [] : file.malformedRecords.filter(inWindow);
@@ -2290,7 +2308,6 @@ export const make = Effect.gen(function* () {
     const rateModelResolver = (provider: UsageProviderKind, model: string) =>
       providerRateModels.get(provider)?.(model);
 
-    const t3SessionOptions = yield* readT3Sessions;
     const aggregator = new UsageAggregator({
       timeZone: input.timeZone,
       sinceDay: input.sinceDay,

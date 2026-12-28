@@ -53,13 +53,21 @@ export const MiniMaxSettings = makeProviderSettingsSchema(
           "Allow /bunny to send explicit requests to the shared MiniMax coordinator. Its history and task list span projects.",
       }),
     ),
+    usageT3Only: Schema.optional(Schema.Boolean).pipe(
+      Schema.annotateKey({
+        title: "Only count T3 Code sessions",
+        providerSettingsForm: { control: "switch" },
+        description:
+          "With Show in Usage enabled, include only MiniMax sessions run by T3 Code. Turn off to include all sessions in this profile.",
+      }),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
   {
-    order: ["binaryPath", "autoPermissions", "memory", "bunny", "advisorModel"],
+    order: ["binaryPath", "autoPermissions", "memory", "bunny", "advisorModel", "usageT3Only"],
   },
 );
 export type MiniMaxSettings = typeof MiniMaxSettings.Type;

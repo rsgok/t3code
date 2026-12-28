@@ -4253,6 +4253,138 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect(
+    "counts MiniMax requests once, prices custom routes and restricts totals to T3 sessions",
+    () =>
+      Effect.gen(function* () {
+        const { home } = yield* setup;
+        const id = ProviderInstanceId.make("minimax");
+        const driver = ProviderDriverKind.make("minimax");
+        const dir = NodePath.join(home, ".minimax-work", "v2", "sqlite");
+        const copy = NodePath.join(home, "copy", "v2", "sqlite");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(dir, { recursive: true });
+          await NodeFSP.mkdir(copy, { recursive: true });
+          const file = NodePath.join(dir, "runtime-state.sqlite");
+          const db = new NodeSqlite.DatabaseSync(file);
+          try {
+            db.exec(
+              `CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY,session_id TEXT,turn_id TEXT,model TEXT,ts INTEGER,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,cost_usd REAL)`,
+            );
+            const insert = db.prepare(
+              "INSERT INTO local_runtime_token_usage VALUES (?, ?, 'turn', ?, ?, 100, 20, 4, 10, 5, ?)",
+            );
+            const ts = Date.parse("2026-08-01T10:05:00Z");
+            insert.run(1, "from-t3", "custom_provider:relay/demo", ts, 0);
+            insert.run(2, "from-t3", "custom_provider:relay/demo", ts, 1.5);
+            insert.run(3, "standalone", "custom_provider:other/demo", ts, 0);
+            insert.run(4, "standalone", "custom_provider:relay/unknown-model", ts, null);
+            insert.run(5, "standalone", "minimax/past", Date.parse("2026-06-01T00:00:00Z"), 2);
+          } finally {
+            db.close();
+          }
+          await NodeFSP.copyFile(file, NodePath.join(copy, "runtime-state.sqlite"));
+        });
+        const instances = {
+          [id]: { driver, enabled: true, usageAccess: "allowed" as const },
+          [ProviderInstanceId.make("minimax-copy")]: {
+            driver,
+            enabled: true,
+            usageAccess: "allowed" as const,
+            environment: [
+              { name: "MINIMAX_DATA_DIR", value: NodePath.join(home, "copy"), sensitive: false },
+            ],
+          },
+        };
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,driver,status,updated_at,payload_json) VALUES
+          ('mm-thread','thread','minimax','minimax','idle','2026-08-01T10:00:00Z',${encodeUnknownJsonString({ nativeThreadRef: { nativeId: "from-t3" } })}),
+          ('other-thread','other','pi','pi','idle','2026-08-01T10:00:00Z',${encodeUnknownJsonString({ nativeThreadRef: { nativeId: "standalone" } })})`;
+          const service = yield* UsageService.make;
+          const config = yield* ServerSettings.ServerSettingsService;
+          const first = yield* service.readSummary(WINDOW);
+          const rows = first.buckets.filter((b) => b.provider === "minimax");
+          assert.equal(rows.length, 3);
+          assert.equal(
+            rows.reduce((sum, b) => sum + b.records, 0),
+            4,
+          );
+          const relay = rows.find((b) => b.model === "custom_provider:relay/demo");
+          assert.deepStrictEqual(relay?.totals, {
+            uncachedInputTokens: 200,
+            cachedInputTokens: 20,
+            cacheCreationTokens: 10,
+            outputTokens: 40,
+            reasoningTokens: 8,
+          });
+          // The second request carries a reported cost instead of the calculated amount.
+          assert.closeTo(relay?.costUsd ?? -1, 1.5 + 0.00015, 1e-10);
+          assert.equal(rows.find((b) => b.model.endsWith("/unknown-model"))?.unpricedTokens, 135);
+          assert.equal(
+            rows.find((b) => b.model === "custom_provider:other/demo")?.costSource,
+            "modelPriced",
+          );
+          assert.deepStrictEqual((yield* service.readSummary(WINDOW)).buckets, first.buckets);
+          yield* config.updateSettings({
+            usagePriceOverrides: {
+              "custom_provider:relay/unknown-model": {
+                inputCostPerMillionTokens: 2,
+                outputCostPerMillionTokens: 4,
+              },
+            },
+          });
+          const priced = (yield* service.readSummary(WINDOW)).buckets.find((b) =>
+            b.model.endsWith("/unknown-model"),
+          );
+          assert.equal(priced?.unpricedRecords, 0);
+          assert.isTrue((priced?.costUsd ?? 0) > 0);
+          yield* config.updateSettings({
+            providerInstances: {
+              [id]: {
+                driver,
+                enabled: true,
+                usageAccess: "allowed",
+                config: { usageT3Only: true },
+              },
+              [ProviderInstanceId.make("minimax-copy")]: {
+                driver,
+                enabled: false,
+                usageAccess: "denied",
+              },
+            },
+          });
+          const scoped = (yield* service.readSummary(WINDOW)).buckets;
+          assert.equal(scoped.length, 1);
+          assert.equal(scoped[0]?.records, 2);
+          assert.equal(scoped[0]?.model, "custom_provider:relay/demo");
+          yield* config.updateSettings({
+            providerInstances: { [id]: { driver, enabled: true, usageAccess: "denied" } },
+          });
+          assert.isEmpty((yield* service.readSummary(WINDOW)).buckets);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-minimax-test",
+              home,
+              settings: { providerInstances: instances, usageHistoryRetentionDays: "unlimited" },
+              environment: { HOME: home, MINIMAX_PROFILE: "work" },
+              ratesDocument: {
+                demo: {
+                  input_cost_per_token: 0.000001,
+                  output_cost_per_token: 0.000002,
+                  cache_read_input_token_cost: 0.0000005,
+                  cache_creation_input_token_cost: 0.000001,
+                },
+              },
+            }),
+          ),
+        );
+      }),
+  );
+
   it.effect("counts a Pi session as T3 Code's by its stored file, for Pi's records only", () =>
     Effect.gen(function* () {
       const { home, settings, transcript } = yield* setup;
