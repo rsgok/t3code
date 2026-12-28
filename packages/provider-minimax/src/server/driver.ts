@@ -1,4 +1,4 @@
-import { TextGenerationError } from "@t3tools/contracts/git";
+import { makeTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { MiniMaxSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -23,12 +23,16 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
+
 import { makeLazyProviderAdapter } from "@t3tools/provider-core/server/lazyAdapter";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import type { MiniMaxAdapterDriverEnv } from "./adapter.ts";
 import { MiniMaxProviderCapabilities } from "./capabilities.ts";
-import { buildInitialMiniMaxProviderSnapshot, checkMiniMaxProviderStatus } from "./status.ts";
+import {
+  discoverSkills,
+  buildInitialMiniMaxProviderSnapshot,
+  checkMiniMaxProviderStatus,
+} from "./status.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("minimax");
 const decodeMiniMaxSettings = Schema.decodeSync(MiniMaxSettings);
@@ -36,24 +40,6 @@ const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
   provider: DRIVER_KIND,
   packageName: null,
 });
-
-const unsupportedTextGeneration: ProviderTextGeneration = (() => {
-  const unsupported = (operation: string) =>
-    Effect.fail(
-      new TextGenerationError({
-        operation,
-        detail: "MiniMax does not provide application text generation.",
-      }),
-    );
-  return {
-    generateCommitMessage: () => unsupported("generateCommitMessage"),
-    generatePrContent: () => unsupported("generatePrContent"),
-    generateBranchName: () => unsupported("generateBranchName"),
-    generateThreadTitle: () => unsupported("generateThreadTitle"),
-    generateReviewGuide: () => unsupported("generateReviewGuide"),
-    generateTranscriptionPostProcessing: () => unsupported("generateTranscriptionPostProcessing"),
-  };
-})();
 
 export type MiniMaxDriverEnv =
   | MiniMaxAdapterDriverEnv
@@ -72,6 +58,7 @@ export const MiniMaxDriver: ProviderDriver<MiniMaxSettings, MiniMaxDriverEnv> = 
     instanceId,
     displayName,
     accentColor,
+    usageAccess,
     environment,
     enabled,
     config,
@@ -114,7 +101,7 @@ export const MiniMaxDriver: ProviderDriver<MiniMaxSettings, MiniMaxDriverEnv> = 
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialMiniMaxProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkMiniMaxProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: checkMiniMaxProviderStatus(effectiveConfig, processEnv, usageAccess).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       ),
@@ -150,7 +137,31 @@ export const MiniMaxDriver: ProviderDriver<MiniMaxSettings, MiniMaxDriverEnv> = 
       enabled,
       snapshot,
       orchestrationAdapter,
-      textGeneration: unsupportedTextGeneration,
+      snapshotForCwd: (cwd) =>
+        !effectiveConfig.enabled
+          ? snapshot.getSnapshot
+          : Effect.all([
+              snapshot.getSnapshot,
+              discoverSkills(effectiveConfig, processEnv, cwd).pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderDriverError({
+                      driver: DRIVER_KIND,
+                      instanceId,
+                      detail: "MiniMax workspace skill discovery failed.",
+                      cause,
+                    }),
+                ),
+              ),
+            ]).pipe(
+              Effect.map(([machine, skills]) => ({
+                ...machine,
+                skills,
+                slashCommandsPending: false,
+              })),
+            ),
+      textGeneration: yield* makeTextGeneration(effectiveConfig.binaryPath, processEnv),
     } satisfies ProviderInstance;
   }),
 };

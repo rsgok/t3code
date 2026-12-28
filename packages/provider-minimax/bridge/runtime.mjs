@@ -1,5 +1,13 @@
 // Built as an additional entry point inside the pinned MiniMax Code source tree.
 // Keep stdout exclusively for the same LF-delimited request/response transport as Pi.
+import {
+  inspectRuntime,
+  discoverSkills,
+  withSkills,
+  generateText,
+  selectModel,
+  streamOutput,
+} from "./t3-features.mjs";
 import { history, inWorkspace } from "./t3-history.mjs";
 import {
   quota,
@@ -18,11 +26,7 @@ import { prepareTuiDataDir } from "./runtime/data-dir.js";
 import { createTuiRuntime, shutdownTuiRuntime } from "./runtime/lifecycle.js";
 import { TuiRunCoordinator } from "./application/run-coordinator.js";
 import { requireTuiAgentAccess } from "./application/login-gate.js";
-import {
-  parseAdvisorOverride,
-  parseHeadlessModelOverride,
-  resolveHeadlessModelSelection,
-} from "./headless/model-selection.js";
+import { parseAdvisorOverride, parseHeadlessModelOverride } from "./headless/model-selection.js";
 import { MINIMAX_CODE_DEFAULT_AGENT_NAME } from "./product-context.js";
 
 const write = process.stdout.write.bind(process.stdout);
@@ -30,7 +34,7 @@ console.log = console.info = console.debug = console.error;
 const send = (value) => write(JSON.stringify(value) + "\n");
 const workspace = NodeFS.realpathSync(process.cwd());
 const version = __CLI_VERSION__;
-let memory, bunny, runtime, api, coordinator, session, active, closing;
+let initialPolicy, memory, bunny, runtime, api, coordinator, session, active, closing;
 const pending = new Map();
 const taskServices = new Set();
 const errorText = (error) => (error instanceof Error ? error.message : String(error));
@@ -75,6 +79,15 @@ async function open(request) {
     throw new Error("Unsupported permission mode");
   globalThis.__t3LivingUi = (id, Type) =>
     active?.livingUi && id === session?.sessionId ? [livingUiTool(Type, publishHtml)] : [];
+  globalThis.__t3Output = (id, ctx, cmd, text) => {
+    if (
+      active?.target.sessionId === id &&
+      ctx.turnId === active.nativeId &&
+      !active.stopped &&
+      ctx.toolCallId
+    )
+      streamOutput(active, ctx.toolCallId, cmd, text, send);
+  };
   globalThis.__t3Advisor = !!request.advisor;
   const dataDir = await prepareTuiDataDir();
   bunny = request.bunny === true;
@@ -98,6 +111,12 @@ async function open(request) {
     diagnosticUploadsEnabled: false,
   });
   api = runtime.adapter;
+  initialPolicy =
+    request.mode === "full-access"
+      ? "bypassPermissions"
+      : request.autoPermissions
+        ? "auto"
+        : "default";
   coordinator = new TuiRunCoordinator(api);
   void watch().catch((e) => {
     if (watching.signal.aborted) return;
@@ -105,7 +124,7 @@ async function open(request) {
     console.error(errorText(e));
     void shutdown();
   });
-  return { protocol: 3, version, livingUi: true };
+  return { protocol: 4, version, livingUi: true };
 }
 
 async function checkAccess(model, sessionId) {
@@ -222,6 +241,10 @@ function present(turn, event, nativeId = turn.id) {
   if ((m.role && m.role !== "assistant") || (m.turnId && m.turnId !== nativeId)) return;
   for (const tool of m.toolCalls ?? []) {
     if (tool.name === "task" && tool.input?.prompt) turn.workerPrompt = tool.input.prompt;
+    if (turn.outputs?.has(tool.id) && (tool.output !== undefined || tool.error)) {
+      clearTimeout(turn.outputs.get(tool.id).timer);
+      turn.outputs.delete(tool.id);
+    }
     const details = tool.output?.details;
     if (details?.task_id && details.session_id && tool.input?.prompt)
       workers.set(details.session_id, tool.input.prompt);
@@ -494,7 +517,13 @@ async function followGoal(turn, start) {
           data: { steps: q.steps },
           turn,
         });
-        send({ type: "request", turnId: turn.id, requestId: q.id, steps: q.steps });
+        send({
+          type: "request",
+          turnId: turn.id,
+          requestId: q.id,
+          steps: q.steps,
+          plan: q.modePayload?.planReview?.markdown,
+        });
         const result = await waiting.promise;
         pending.delete(q.id);
         turn.waiting = undefined;
@@ -553,7 +582,9 @@ async function run(turn, request, model) {
     const target = turn.target;
     const plan = (await api.getSession(target.sessionId))?.interactionMode === "plan";
     const content =
-      target === session ? await memory.content(ctx.content ?? request.text) : ctx.content;
+      target === session
+        ? await memory.content(await withSkills(api, workspace, ctx.content ?? request.text))
+        : ctx.content;
     if (request.plan && !plan && !(await api.getPlanModeCapabilities()).entryEnabled)
       throw new Error("MiniMax Plan Mode is disabled");
     if (turn.stopped) return;
@@ -597,11 +628,7 @@ async function run(turn, request, model) {
         (q.requester?.sessionId && q.requester.sessionId !== target.sessionId)
       )
         break;
-      if (q.modePayload?.planReview?.markdown) {
-        terminal = { status: "succeeded", plan: q.modePayload.planReview.markdown };
-        await api.dismissQuestionnaire(agent, q.id);
-        break;
-      }
+      if (q.modePayload?.planReview) turn.reviewed = true;
       if (!q.steps?.length) throw new Error("MiniMax returned an empty questionnaire");
       const waiting = Promise.withResolvers();
       turn.waiting = waiting;
@@ -611,18 +638,25 @@ async function run(turn, request, model) {
         data: { steps: q.steps },
         turn,
       });
-      send({ type: "request", turnId: turn.id, requestId: q.id, steps: q.steps });
+      send({
+        type: "request",
+        turnId: turn.id,
+        requestId: q.id,
+        steps: q.steps,
+        plan: q.modePayload?.planReview?.markdown,
+      });
       terminal = await waiting.promise;
       turn.waiting = undefined;
       pending.delete(q.id);
       if (terminal.status === "cancelled") break;
     }
-    if (request.plan && terminal.status === "succeeded" && !terminal.plan)
+    if (request.plan && !turn.reviewed && terminal.status === "succeeded" && !terminal.plan)
       terminal.plan = terminal.answer ?? undefined;
   } catch (error) {
     terminal = { status: "failed", error: errorText(error) };
   } finally {
     turn.finishing = true;
+    for (const state of turn.outputs?.values() ?? []) clearTimeout(state.timer);
     await Promise.allSettled(turn.sides);
     clearInterval(timer);
     clearTimeout(turn.handoffTimer);
@@ -672,11 +706,16 @@ async function command(req) {
     case "prompt": {
       if (active || !session || req.sessionId !== session.sessionId)
         throw new Error("No matching idle session");
-      const model = await resolveHeadlessModelSelection({
-        runtime: api,
-        session,
-        model: req.model === "default" ? undefined : req.model,
-      });
+      const policy =
+        initialPolicy === "bypassPermissions"
+          ? initialPolicy
+          : req.permission === "ask"
+            ? "default"
+            : req.permission === "auto"
+              ? "auto"
+              : initialPolicy;
+      if ((await api.getPermissionMode()) !== policy) await api.setPermissionMode(policy);
+      const model = await selectModel(api, session, req);
       if (req.advisor) {
         const selected = await api.selectSessionAdvisor(
           parseAdvisorOverride(req.advisor),
@@ -735,9 +774,20 @@ async function command(req) {
   }
 }
 
-const lines = NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const inspectMode = process.argv[2];
+const single = [
+  "--catalog",
+  "--usage",
+  "--inspect",
+  "--inspect-usage",
+  "--skills",
+  "--generate",
+].includes(inspectMode);
+const lines = single
+  ? undefined
+  : NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let chain = Promise.resolve();
-lines.on("line", (line) => {
+lines?.on("line", (line) => {
   chain = chain
     .then(async () => {
       const req = JSON.parse(line);
@@ -761,23 +811,40 @@ async function shutdown() {
     await coordinator?.abort();
     if (runtime) await shutdownTuiRuntime(runtime);
   } finally {
-    process.exit(0);
+    process.exit(process.exitCode ?? 0);
   }
 }
-if (["--catalog", "--usage"].includes(process.argv[2])) {
-  chain = open({ mode: "approval-required", catalog: true })
-    .then(async () =>
-      send(
-        process.argv[2] === "--usage"
-          ? quota(
-              await api.getAccountStatus(undefined, {
-                includeMembership: true,
-                forceRefresh: true,
-              }),
-            )
-          : await catalog(api),
-      ),
-    )
+async function once() {
+  let complete;
+  if (inspectMode === "--generate")
+    globalThis.__t3BindText = (fn) => {
+      complete = fn;
+    };
+  await open({
+    mode: "approval-required",
+    catalog: inspectMode !== "--skills" && inspectMode !== "--generate",
+  });
+  if (inspectMode === "--catalog") return catalog(api);
+  if (inspectMode === "--usage")
+    return quota(
+      await api.getAccountStatus(undefined, { includeMembership: true, forceRefresh: true }),
+    );
+  if (inspectMode === "--skills") return discoverSkills(api, workspace);
+  if (inspectMode === "--generate") {
+    let body = "";
+    process.stdin.setEncoding("utf8");
+    for await (const chunk of process.stdin) body += chunk;
+    return generateText(api, workspace, complete, JSON.parse(body), checkAccess);
+  }
+  return inspectRuntime(api, version, inspectMode === "--inspect-usage");
+}
+if (single) {
+  chain = once()
+    .then((data) => new Promise((resolve) => write(JSON.stringify(data) + "\n", resolve)))
+    .catch((e) => {
+      process.exitCode = 1;
+      console.error("MiniMax command failed:", errorText(e));
+    })
     .finally(shutdown);
 } else lines.on("close", () => void chain.finally(shutdown));
 process.once("SIGTERM", shutdown);

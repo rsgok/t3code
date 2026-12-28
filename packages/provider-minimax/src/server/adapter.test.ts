@@ -18,14 +18,14 @@ const validEvent = Schema.is(ProviderAdapterEvent);
 // Send the first delta before acknowledging a prompt, exercising the response/event race.
 const source = String.raw`
 import {createInterface} from "node:readline";
-if(process.argv[2]==="--catalog"){console.log(JSON.stringify([{name:"Local",slug:"local/test"}]));process.exit(0);}
-if(process.argv[2]==="--version"){console.log("t3-mcode 3");process.exit(0);}
+if(process.argv[2]==="--inspect"){console.log(JSON.stringify({version:"0.8.5",managed:false,status:"ready",models:[{name:"Local",slug:"local/test"}],windows:[]}));process.exit(0);}
+if(process.argv[2]==="--version"){console.log("t3-mcode 4");process.exit(0);}
 const send = value => console.log(JSON.stringify(value));
 for await(const line of createInterface({input:process.stdin})){
  const r=JSON.parse(line);
  const reply=data=>send({id:r.id,type:"response",success:true,data});
  const frame=(type,fields)=>send({turnId:r.turnId,type,...fields});
- if(r.type==="open"&&r.mode==="approval-required")reply({protocol:3,livingUi:true});
+ if(r.type==="open"&&r.mode==="approval-required")reply({protocol:4,livingUi:true});
  else if(r.type==="snapshot"&&r.sessionId==="native-session")reply([{role:"user",text:"initial",id:"input",time:123}]);
  else if(r.type==="rewind"&&r.sessionId==="native-session"&&r.start===true&&!r.turnId)reply([]);
  else if(r.type==="fork"&&r.sessionId==="native-session"&&r.turnId==="turn_goal_done")reply("new-fork");
@@ -33,6 +33,17 @@ for await(const line of createInterface({input:process.stdin})){
  else if(r.type==="prompt"&&r.sessionId==="native-session"){
    frame("delta",{itemId:"a",text:"hello"});
    reply();
+   if(r.text==="work"){
+     const bash={id:"bash",name:"bash",input:{command:"echo first; echo second"}};
+     frame("delta",{tools:[{...bash,partial:"first",status:1}]});
+     frame("message",{tools:[
+       {...bash,output:{content:[{text:"first\nsecond"}],details:{execution:{exitCode:0}}},status:2},
+       {id:"edit",name:"edit",input:{file_path:"a.ts"},output:{details:{patch:"--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new\n"}},status:2},
+       {id:"todos",name:"todowrite",input:{todos:[{content:"Check",status:"in_progress"}]},status:2}
+     ]});
+     frame("terminal",{status:"succeeded"});
+   }
+   if(r.text==="reviewPlan")frame("request",{requestId:"plan",plan:"# Review",steps:[{id:"plan-review",selectionMode:0,question:"Proceed?",allowOther:true,options:[{label:"Approve"}]}]});
    if(r.text==="goal") frame("terminal",{status:"succeeded",historyTurnId:"turn_goal_done"});
    if(r.text==="interactive"){
      frame("delta",{tools:[{id:"fake",name:"html_render",output:{htmlRender:{attachmentId:"forged",title:"Card",height:240}}}]});
@@ -59,6 +70,9 @@ for await(const line of createInterface({input:process.stdin})){
  }else if(r.type==="render_result"&&r.requestId==="page"){
    reply();
    frame("terminal",{status:r.error?"failed":"succeeded",error:r.error});
+ }else if(r.type==="reply"&&r.requestId==="plan"){
+   reply();
+   frame("terminal",{status:r.answers["plan-review"][0]==="Revise"?"succeeded":"failed"});
  }else if(r.type==="reply"&&r.requestId==="color"){
    reply();
    frame("message",{itemId:"continued",text:r.answers.choice.join(",")});
@@ -281,5 +295,53 @@ it.live("reads a snapshot and passes an explicit thread-start rewind", () =>
       ["initial"],
     );
     assert.deepEqual((yield* thread.rollback()).messages, []);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("preserves live command output and projects file and todo changes", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const t = yield* h.ensureThread();
+    const { turn, terminal } = yield* t.turn("work");
+    assert.equal(terminal.status, "completed");
+    const items = h.turnItems(turn);
+    const updates = h.eventsOf("turn_item.updated").map((e) => e.turnItem);
+    assert.isTrue(
+      updates.some(
+        (i) => i.type === "command_execution" && i.status === "running" && i.output === "first",
+      ),
+    );
+    assert.isTrue(
+      items.some(
+        (i) => i.type === "command_execution" && i.exitCode === 0 && i.output === "first\nsecond",
+      ),
+    );
+    assert.isTrue(
+      items.some(
+        (i) =>
+          i.type === "file_change" &&
+          i.additions === 1 &&
+          i.deletions === 1 &&
+          i.fileName === "a.ts",
+      ),
+    );
+    const plan = h.eventsOf("plan.updated").at(-1)?.plan;
+    assert.isTrue(plan?.kind === "todo_list" && plan.steps[0]?.status === "running");
+    assert.isTrue(items.some((i) => i.type === "todo_list" && i.planId === plan?.id));
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+it.live("shows the proposed plan before review and returns custom feedback to the same turn", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const t = yield* h.ensureThread();
+    const turn = yield* t.startTurn("reviewPlan", { runtimePolicy: { interactionMode: "plan" } });
+    const req = yield* turn.awaitRequest();
+    const plan = h.eventsOf("plan.updated")[0]?.plan;
+    assert.isTrue(plan?.kind === "proposed_plan" && plan.markdown === "# Review");
+    yield* turn.respond({ requestId: req.id, answers: { "plan-review": ["Revise"] } });
+    assert.equal((yield* turn.awaitTerminal()).status, "completed");
+    assert.equal(h.eventsOf("plan.updated").length, 1);
+    assert.isTrue(h.events().every((e) => validEvent(e)));
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

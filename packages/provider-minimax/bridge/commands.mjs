@@ -37,7 +37,13 @@ export async function catalog(api, id) {
       slug: m.providerId + "/" + m.modelId,
       name: m.displayName || m.modelId,
       selected: !!m.selected,
-      context: m.contextLimit,
+      context: m.defaultContextLimit ?? m.contextLimit,
+      effort: m.defaultEffort,
+      efforts: m.effortOptions,
+      windows: m.contextWindowOptions,
+      costly: (m.contextWindowOptions ?? []).filter(
+        (n) => m.contextWindowOptionHints?.[n] === "higher_usage",
+      ),
     }));
 }
 
@@ -290,8 +296,13 @@ export async function executeCommand(cmd, ctx) {
         .join("\n");
     case "usage":
       return quota(await api.getAccountStatus(id, { includeMembership: true, forceRefresh: true }));
-    case "permissions":
-      return "MiniMax permissions · " + (await api.getPermissionMode());
+    case "permissions": {
+      const mode = await api.getPermissionMode();
+      return (
+        "MiniMax permissions · " +
+        (mode === "default" ? "ask" : mode === "bypassPermissions" ? "full access" : mode)
+      );
+    }
     case "context": {
       const snap = await api.getContextSnapshot(id);
       return (

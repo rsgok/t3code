@@ -1,3 +1,5 @@
+import { projectTool } from "./toolItems.ts";
+import { selectedOptions } from "./options.ts";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   OrchestrationV2ProviderSession,
@@ -77,10 +79,11 @@ const isSnapshot = Schema.is(
   ),
 );
 const isHello = Schema.is(
-  Schema.Struct({ protocol: Schema.Literal(3), livingUi: Schema.optional(Schema.Boolean) }),
+  Schema.Struct({ protocol: Schema.Literal(4), livingUi: Schema.optional(Schema.Boolean) }),
 );
 const optionalText = Schema.optional(Schema.String);
 const Tool = Schema.Struct({
+  partial: optionalText,
   id: optionalText,
   name: Schema.String,
   input: Schema.optional(Schema.Unknown),
@@ -89,6 +92,7 @@ const Tool = Schema.Struct({
   status: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
 });
 const Step = Schema.Struct({
+  allowOther: Schema.optional(Schema.Boolean),
   id: Schema.String,
   header: optionalText,
   question: Schema.String,
@@ -135,6 +139,7 @@ const Frame = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("request"),
+    plan: optionalText,
     turnId: Schema.String,
     requestId: Schema.String,
     tool: optionalText,
@@ -171,6 +176,7 @@ interface Item {
   tool?: typeof Tool.Type;
 }
 interface Turn {
+  todoId?: Extract<OrchestrationV2TurnItem, { type: "todo_list" }>["planId"];
   input: Adapter.ProviderAdapterTurnInput;
   nativeId: string;
   entity: OrchestrationV2ProviderTurn;
@@ -355,6 +361,70 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         providerThreadId: t.entity.providerThreadId,
         providerTurnId: t.entity.id,
       });
+      const publishPlan = Effect.fnUntraced(function* (
+        t: Turn,
+        markdown: string,
+        at: DateTime.Utc,
+      ) {
+        const key = { driver, nativeItemId: t.nativeId + ":plan:" + t.ordinal };
+        const nodeId = ids.derive.nodeFromProviderItem(key);
+        const planId = yield* ids.allocate.plan({
+          driver,
+          threadId: t.input.threadId,
+          runId: t.input.runId,
+        });
+        const base = {
+          ...common(t),
+          nativeItemRef: ref(key.nativeItemId),
+          status: "completed" as const,
+          startedAt: at,
+          completedAt: at,
+        };
+        yield* emit({
+          type: "node.updated",
+          driver,
+          node: {
+            ...base,
+            id: nodeId,
+            kind: "plan",
+            rootNodeId: t.input.rootNodeId,
+            parentNodeId: t.input.rootNodeId,
+            countsForRun: false,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+          },
+        });
+        yield* emit({
+          type: "plan.updated",
+          driver,
+          plan: {
+            id: planId,
+            threadId: t.input.threadId,
+            runId: t.input.runId,
+            nodeId,
+            kind: "proposed_plan",
+            status: "active",
+            markdown: markdown,
+          },
+        });
+        yield* emit({
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            ...base,
+            id: ids.derive.turnItemFromProviderItem(key),
+            nodeId,
+            parentItemId: null,
+            ordinal: ++t.ordinal,
+            title: null,
+            updatedAt: at,
+            type: "proposed_plan",
+            planId,
+            markdown: markdown,
+            streaming: false,
+          },
+        });
+      });
       const publish = Effect.fnUntraced(function* (
         t: Turn,
         it: Item,
@@ -431,6 +501,47 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           });
         } else if (it.tool) {
           const { name, input: args, output, error: failure } = it.tool;
+          const projection = projectTool(it.tool);
+          if (projection?.type === "todo_list") {
+            const planId =
+              t.todoId ??
+              (yield* ids.allocate.plan({
+                driver,
+                threadId: t.input.threadId,
+                runId: t.input.runId,
+              }));
+            t.todoId = planId;
+            const steps = projection.steps;
+            yield* emit({
+              type: "plan.updated",
+              driver,
+              plan: {
+                id: planId,
+                threadId: t.input.threadId,
+                runId: t.input.runId,
+                nodeId,
+                kind: "todo_list",
+                status: steps.every((step) => step.status === "completed") ? "completed" : "active",
+                steps,
+              },
+            });
+            yield* emit({
+              type: "turn_item.updated",
+              driver,
+              turnItem: { ...base, ...projection, planId },
+            });
+            it.done = !streaming;
+            return;
+          }
+          if (projection) {
+            yield* emit({
+              type: "turn_item.updated",
+              driver,
+              turnItem: { ...base, ...projection },
+            });
+            it.done = !streaming;
+            return;
+          }
           yield* emit({
             type: "turn_item.updated",
             driver,
@@ -795,6 +906,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           return;
         }
         if (frame.type === "request") {
+          if (frame.plan?.trim()) yield* publishPlan(t, frame.plan, at);
           const nativeRequestId = frame.requestId;
           const requestId = yield* ids.allocate.runtimeRequest({
             driver,
@@ -855,6 +967,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
                   id: s.id,
                   header: s.header || title,
                   question: s.question,
+                  ...(s.allowOther === undefined ? {} : { allowCustomAnswer: s.allowOther }),
                   multiSelect: s.selectionMode === "multiple" || s.selectionMode === 1,
                   options: (s.options ?? []).map((o) => ({
                     label: o.label,
@@ -879,64 +992,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         if (frame.type === "terminal") {
           if (t !== active) return;
           if (frame.status === "succeeded" && frame.plan?.trim()) {
-            const key = { driver, nativeItemId: t.nativeId + ":plan" };
-            const nodeId = ids.derive.nodeFromProviderItem(key);
-            const planId = yield* ids.allocate.plan({
-              driver,
-              threadId: t.input.threadId,
-              runId: t.input.runId,
-            });
-            const base = {
-              ...common(t),
-              nativeItemRef: ref(key.nativeItemId),
-              status: "completed" as const,
-              startedAt: at,
-              completedAt: at,
-            };
-            yield* emit({
-              type: "node.updated",
-              driver,
-              node: {
-                ...base,
-                id: nodeId,
-                kind: "plan",
-                rootNodeId: t.input.rootNodeId,
-                parentNodeId: t.input.rootNodeId,
-                countsForRun: false,
-                runtimeRequestId: null,
-                checkpointScopeId: null,
-              },
-            });
-            yield* emit({
-              type: "plan.updated",
-              driver,
-              plan: {
-                id: planId,
-                threadId: t.input.threadId,
-                runId: t.input.runId,
-                nodeId,
-                kind: "proposed_plan",
-                status: "active",
-                markdown: frame.plan,
-              },
-            });
-            yield* emit({
-              type: "turn_item.updated",
-              driver,
-              turnItem: {
-                ...base,
-                id: ids.derive.turnItemFromProviderItem(key),
-                nodeId,
-                parentItemId: null,
-                ordinal: ++t.ordinal,
-                title: null,
-                updatedAt: at,
-                type: "proposed_plan",
-                planId,
-                markdown: frame.plan,
-                streaming: false,
-              },
-            });
+            yield* publishPlan(t, frame.plan, at);
           }
           const status =
             frame.status === "cancelled"
@@ -1088,6 +1144,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
             if (opts.onPromptOffer) yield* opts.onPromptOffer;
             yield* rpc({
               type: "prompt",
+              ...selectedOptions(opts.modelSelection),
               livingUi:
                 hello.livingUi === true &&
                 (yield* sessions.read(opts.threadId))?.providerInstanceId === instanceId,

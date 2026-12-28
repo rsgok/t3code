@@ -7,7 +7,7 @@ export const t3Plugin = {
     build.onLoad(
       {
         filter:
-          /\/(llm-retry|embedded-host|background-task\/service|local-turn-tool-catalog|local-turn-tool-ptc-policy)\.ts$/,
+          /\/(llm-retry|embedded-host|bash-runner|runtime-session-composition|background-task\/service|local-turn-tool-catalog|local-turn-tool-ptc-policy)\.ts$/,
       },
       async ({ path }) => {
         let edits;
@@ -22,6 +22,38 @@ export const t3Plugin = {
             ["baseDelayMs: 5_000,", "baseDelayMs: 800,"],
             ["maxDelayMs: 30_000,", "maxDelayMs: 3_000,"],
             ["maxRetryElapsedMs: 300_000,", "maxRetryElapsedMs: 12_000,"],
+          ];
+        } else if (path.endsWith("/local-runtime/src/background-task/bash-runner.ts")) {
+          // Tap the existing foreground output writer after permission checks.
+          edits = [
+            [
+              "      onOutput: output.push,",
+              `      onOutput: (text, bytes) => {
+        output.push(text, bytes);
+        if (input.executionMode === 'managed_foreground')
+          globalThis.__t3Output?.(input.parentSession.sessionId, input.toolCtx, input.command, text);
+      },`,
+            ],
+          ];
+        } else if (
+          path.endsWith("/local-runtime-v2/src/application/session/runtime-session-composition.ts")
+        ) {
+          // Use the runtime's text-only completion path. It has no Agent tools.
+          edits = [
+            [
+              "  createProductionSessionTitleModel,",
+              "  createProductionModelTextCompletion, createProductionSessionTitleModel,",
+            ],
+            [
+              "  executionSessionSystem = sessionSystem;",
+              `  executionSessionSystem = sessionSystem;
+  if(globalThis.__t3BindText){
+    const complete = createProductionModelTextCompletion({agents:product.agents,preparation}, input.nowMs);
+    globalThis.__t3BindText(async (id, request) => complete({
+      ...request,session:await sessionSystem.sessions.records.requireSession(id)
+    }));
+  }`,
+            ],
           ];
         } else if (path.endsWith("/local-runtime/src/background-task/service.ts")) {
           // The TUI port lists shell jobs but only exposes stop for delegated agents.

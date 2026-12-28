@@ -62,7 +62,6 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/men
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import {
   type CustomModelSave,
@@ -91,6 +90,7 @@ import type { ProviderMenuAction } from "./ProviderSetupSection";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SaveMark, useSaveFeedback } from "./SaveFeedback";
 import type { SecretSource } from "./SecretSourceInput";
+import { LimitWindows } from "../usage/UsageLimits";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 
 const NO_PROJECTS: ReadonlyArray<{
@@ -289,9 +289,7 @@ export function ProviderInstanceDetail({
     readInstanceCustomModels(instance),
     (next) => onUpdate(withCustomModels(instance, next)),
   );
-  const readsUsage = Object.values(PROVIDER_PRESENTATION).some(
-    (presentation) => presentation.driverKind === instance.driver,
-  );
+  const usageDescription = usageAccessReadsSentence(instance.driver, m);
   const signInKey = driverOption?.signInKey && signInKeyText(driverOption.signInKey, m);
   const keyVariable =
     signInKey && readProviderEnvironmentVariable(instance.environment, signInKey.name);
@@ -359,6 +357,12 @@ export function ProviderInstanceDetail({
           </div>
           <div aria-live="polite" className="text-xs text-muted-foreground">
             <span>{progress ?? summary.headline}</span>
+            {enabled &&
+            provider?.driver === "minimax" &&
+            provider.auth.label &&
+            !summary.headline.includes(provider.auth.label) ? (
+              <span> · {provider.auth.label}</span>
+            ) : null}
             {!accountRows && email && enabled && provider?.auth.status === "authenticated" ? (
               <>
                 <span aria-hidden> · </span>
@@ -595,6 +599,23 @@ export function ProviderInstanceDetail({
         className="has-[>[data-slot=settings-group]:empty]:hidden"
       >
         {accountRows}
+        {enabled &&
+        instance.usageAccess === "allowed" &&
+        provider?.driver === "minimax" &&
+        provider.usageLimits ? (
+          <div className="px-4 py-2 text-xs text-muted-foreground">
+            {provider.usageLimits.windows.length ? (
+              <LimitWindows
+                driver={provider.driver}
+                windows={provider.usageLimits.windows}
+                now={Date.parse(provider.usageLimits.checkedAt)}
+                compact
+              />
+            ) : (
+              provider.usageLimits.unavailable?.message
+            )}
+          </div>
+        ) : null}
         {driverOption ? (
           <div {...inertWhenReadOnly} className={cn("empty:hidden", inertWhenReadOnly.className)}>
             <ProviderSettingsForm
@@ -610,15 +631,19 @@ export function ProviderInstanceDetail({
             />
           </div>
         ) : null}
-        {readsUsage ? (
+        {usageDescription !== null ? (
           <SettingsRow
             title={
               <>
-                <T>Show in Usage</T>
+                {instance.driver === "minimax" ? (
+                  <T>Show Token Plan limits</T>
+                ) : (
+                  <T>Show in Usage</T>
+                )}
                 <SaveMark status={usageSave.status} />
               </>
             }
-            description={usageAccessReadsSentence(instance.driver, m)}
+            description={usageDescription}
             control={
               <Switch
                 checked={instance.usageAccess === "allowed"}

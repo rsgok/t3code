@@ -33,7 +33,7 @@ export const MiniMaxProviderCapabilities = {
   streaming: {
     streamsAssistantText: true,
     streamsReasoning: true,
-    streamsToolOutput: false,
+    streamsToolOutput: true,
     streamsPlanText: false,
     emitsMessageCompleted: true,
   },
@@ -55,8 +55,8 @@ export const MiniMaxProviderCapabilities = {
     approvalsCanOriginateFromSubagents: false,
   },
   planning: {
-    emitsPlanUpdated: false,
-    emitsTodoList: false,
+    emitsPlanUpdated: true,
+    emitsTodoList: true,
     emitsProposedPlan: true,
     supportsStructuredQuestions: true,
     planDeltasHaveItemIds: false,

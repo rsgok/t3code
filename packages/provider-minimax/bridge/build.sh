@@ -4,6 +4,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 cd "$1"
 cp "$here/runtime.mjs" packages/tui/src/t3-mcode.mjs
 cp "$here/history.mjs" packages/tui/src/t3-history.mjs
+cp "$here/features.mjs" packages/tui/src/t3-features.mjs
 cp "$here/commands.mjs" packages/tui/src/t3-commands.mjs
 cp "$here/living-ui.mjs" packages/tui/src/t3-living-ui.mjs
 cp "$here/build-plugin.mjs" scripts/t3-plugin.mjs
