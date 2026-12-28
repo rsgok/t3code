@@ -602,7 +602,8 @@ export function ProviderInstanceDetail({
         {enabled &&
         instance.usageAccess === "allowed" &&
         provider?.driver === "minimax" &&
-        provider.usageLimits ? (
+        provider.usageLimits &&
+        (provider.usageLimits.windows.length > 0 || provider.usageLimits.unavailable?.message) ? (
           <div className="px-4 py-2 text-xs text-muted-foreground">
             {provider.usageLimits.windows.length ? (
               <LimitWindows

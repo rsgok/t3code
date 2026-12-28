@@ -66,12 +66,7 @@ const snapshot = Effect.fn("MiniMax.snapshot")(function* (
       ? "Sign in required"
       : info?.source === "byok"
         ? "Custom API"
-        : info?.tier ||
-          (info?.quota === "not-subscribed"
-            ? "No Token Plan"
-            : info?.managed
-              ? "MiniMax account"
-              : undefined);
+        : info?.tier || (info?.managed ? "MiniMax account" : undefined);
   return buildServerProvider({
     enabled: settings.enabled,
     checkedAt,
@@ -150,18 +145,11 @@ const snapshot = Effect.fn("MiniMax.snapshot")(function* (
                 : {
                     checkedAt,
                     windows: [],
-                    unavailable: {
-                      reason:
-                        info?.quota === "not-subscribed" || info?.source === "byok"
-                          ? "unsupported"
-                          : "probeFailed",
-                      message:
-                        info?.quota === "not-subscribed"
-                          ? "No active Token Plan"
-                          : info?.source === "byok"
-                            ? "Custom API quota unavailable"
-                            : "Token Plan quota unavailable",
-                    },
+                    // Limits treats an unsupported account without a message as a normal empty state.
+                    unavailable:
+                      info?.quota === "not-subscribed" || info?.source === "byok"
+                        ? { reason: "unsupported" }
+                        : { reason: "probeFailed", message: "Token Plan quota unavailable" },
                   },
           }
         : {}),
