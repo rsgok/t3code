@@ -30,6 +30,7 @@ export const MiniMaxSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({
         title: "Auto permissions",
+        providerSettingsForm: { control: "switch" },
         description:
           "Allow MiniMax to classify supervised actions automatically in new sessions. Full access still takes precedence.",
       }),
@@ -38,6 +39,7 @@ export const MiniMaxSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({
         title: "Memory",
+        providerSettingsForm: { control: "switch" },
         description:
           "Enable native MiniMax memory where permitted and /memory project notes. New conversations can receive saved context.",
       }),
@@ -46,6 +48,7 @@ export const MiniMaxSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({
         title: "Bunny coordinator",
+        providerSettingsForm: { control: "switch" },
         description:
           "Allow /bunny to send explicit requests to the shared MiniMax coordinator. Its history and task list span projects.",
       }),
