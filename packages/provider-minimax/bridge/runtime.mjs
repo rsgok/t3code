@@ -1,5 +1,15 @@
 // Built as an additional entry point inside the pinned MiniMax Code source tree.
 // Keep stdout exclusively for the same LF-delimited request/response transport as Pi.
+import { history, inWorkspace } from "./t3-history.mjs";
+import {
+  quota,
+  catalog,
+  parseCommand,
+  executeCommand,
+  projectMemory,
+  goalSummary,
+} from "./t3-commands.mjs";
+import * as NodeTimersPromises from "node:timers/promises";
 import { livingUiTool } from "./t3-living-ui.mjs";
 import * as NodeReadline from "node:readline";
 import * as NodeFS from "node:fs";
@@ -20,8 +30,9 @@ console.log = console.info = console.debug = console.error;
 const send = (value) => write(JSON.stringify(value) + "\n");
 const workspace = NodeFS.realpathSync(process.cwd());
 const version = __CLI_VERSION__;
-let runtime, api, coordinator, session, active, closing;
+let memory, bunny, runtime, api, coordinator, session, active, closing;
 const pending = new Map();
+const taskServices = new Set();
 const errorText = (error) => (error instanceof Error ? error.message : String(error));
 
 const renders = new Map();
@@ -65,12 +76,22 @@ async function open(request) {
   globalThis.__t3LivingUi = (id, Type) =>
     active?.livingUi && id === session?.sessionId ? [livingUiTool(Type, publishHtml)] : [];
   globalThis.__t3Advisor = !!request.advisor;
+  const dataDir = await prepareTuiDataDir();
+  bunny = request.bunny === true;
+  globalThis.__t3Tasks = (service) => taskServices.add(service);
+  globalThis.__t3Memory = request.memory === true;
+  memory = projectMemory(dataDir, workspace, globalThis.__t3Memory);
   runtime = await createTuiRuntime({
-    dataDir: await prepareTuiDataDir(),
-    workspaceDir: workspace,
+    dataDir,
+    workspaceDir: request.catalog ? dataDir : workspace,
     version,
     permissionModeScope: "process",
-    permissionMode: request.mode === "full-access" ? "bypassPermissions" : "default",
+    permissionMode:
+      request.mode === "full-access"
+        ? "bypassPermissions"
+        : request.autoPermissions === true
+          ? "auto"
+          : "default",
     promptMode: "tui",
     surface: "tui",
     ptcDefaultOn: true,
@@ -84,7 +105,7 @@ async function open(request) {
     console.error(errorText(e));
     void shutdown();
   });
-  return { protocol: 2, version, livingUi: true };
+  return { protocol: 3, version, livingUi: true };
 }
 
 async function checkAccess(model, sessionId) {
@@ -102,7 +123,7 @@ async function interactions(turn) {
   if (active !== turn || turn.polling) return;
   turn.polling = true;
   try {
-    const agent = session.agentName ?? MINIMAX_CODE_DEFAULT_AGENT_NAME;
+    const agent = turn.target.agentName ?? MINIMAX_CODE_DEFAULT_AGENT_NAME;
     const permissions = await api.listPendingPermissions();
     if (active !== turn) return;
     function offer(id, data, agentName) {
@@ -111,7 +132,12 @@ async function interactions(turn) {
       send({ type: "request", turnId: turn.id, requestId: id, ...data });
     }
     for (const p of permissions) {
-      if (p.sessionId !== session.sessionId && !workers.has(p.sessionId)) continue;
+      if (
+        p.sessionId !== turn.target.sessionId &&
+        !turn.peers.has(p.sessionId) &&
+        !workers.has(p.sessionId)
+      )
+        continue;
       offer(
         p.requestId,
         {
@@ -322,8 +348,26 @@ async function observe(event) {
     workers.set(event.sessionId, active.workerPrompt);
     await syncTasks(active);
   }
-  if (event.sessionId !== session.sessionId) return;
-  const turn = active;
+  const turn = active?.target.sessionId === event.sessionId ? active : undefined;
+  if (!turn && event.sessionId !== session.sessionId) return;
+  if (
+    turn?.goal &&
+    event.type === "session.start" &&
+    event.runSource !== "background-task-delivery"
+  ) {
+    turn.nativeId = event.turnId;
+    turn.goalIds.add(event.turnId);
+  }
+  if (
+    turn?.goalIds?.has(event.turnId) &&
+    ["session.finish", "session.error", "session.abort"].includes(event.type)
+  ) {
+    const messages = await api.getMessages(event.sessionId, 100);
+    for (const message of messages)
+      if (message.turnId === event.turnId && message.role === "assistant")
+        present(turn, { type: "message", message }, event.turnId);
+    turn.goalIds.delete(event.turnId);
+  }
   if (
     event.type === "session.llm_retry" &&
     turn &&
@@ -361,7 +405,7 @@ async function observe(event) {
     turn?.waiting && turn.replying && turn.nativeId === event.turnId && turn.nativeId !== turn.id;
   if (!delivery && !continuation) return;
   const owner = delivery?.turn ?? turn;
-  const messages = (await api.getMessages(session.sessionId, 100)).filter(
+  const messages = (await api.getMessages(event.sessionId, 100)).filter(
     (m) => m.turnId === event.turnId && m.role === "assistant",
   );
   for (const message of messages) present(owner, { type: "message", message }, event.turnId);
@@ -389,6 +433,14 @@ async function watch() {
 
 async function stop(turn) {
   turn.stopped = true;
+  await Promise.allSettled([...turn.peers.values()].map((peer) => peer.abort()));
+  if (turn.goal) {
+    await api.patchGoal(session.sessionId, { status: "paused" }).catch(() => {});
+    if (turn.goalIds.has(turn.nativeId))
+      await api
+        .abortSession({ id: session.sessionId, turnId: turn.nativeId, reason: "user_stop" })
+        .catch(() => {});
+  }
   for (const render of renders.values()) if (render.turn === turn) render.cancel();
   if (turn.waiting) {
     for (const [id, entry] of pending) {
@@ -397,9 +449,85 @@ async function stop(turn) {
     }
     turn.waiting.resolve({ status: "cancelled" });
     if (turn.nativeId !== turn.id)
-      await api.abortSession({ id: session.sessionId, turnId: turn.nativeId, reason: "abort" });
+      await api.abortSession({ id: turn.target.sessionId, turnId: turn.nativeId, reason: "abort" });
   }
   await coordinator.abort();
+}
+
+function notice(turn, text) {
+  send({ type: "message", turnId: turn.id, itemId: NodeCrypto.randomUUID(), text });
+}
+async function followGoal(turn, start) {
+  turn.goal = true;
+  const id = session.sessionId;
+  try {
+    if (turn.model && !(await api.selectSessionModel(turn.model, id)))
+      throw new Error("MiniMax could not select the goal model");
+    const goal = await start();
+    turn.ownsGoal = true;
+    notice(turn, goalSummary(goal));
+    for (;;) {
+      await NodeTimersPromises.setTimeout(250);
+      if (turn.stopped) {
+        await api.patchGoal(id, { status: "paused" }).catch(() => {});
+        return "Goal paused";
+      }
+      const current = await api.getGoal(id);
+      if (!current || current.goalId !== goal.goalId) return "Goal cleared";
+      if (
+        current.status !== "active" &&
+        (!turn.goalIds.size || ["idle", "terminal"].includes((await api.getActiveRun(id)).state))
+      ) {
+        await eventQueue;
+        if (current.statusReason === "paused(infra_retryable)")
+          throw new Error(
+            "Goal paused after a MiniMax runtime failure. Check the model and account before resuming.",
+          );
+        return goalSummary(current);
+      }
+      const q = await api.getPendingQuestionnaire(session.agentName, id);
+      if (q?.steps?.length && !pending.has(q.id)) {
+        const waiting = Promise.withResolvers();
+        turn.waiting = waiting;
+        pending.set(q.id, {
+          agentName: q.requester?.agentName ?? session.agentName,
+          data: { steps: q.steps },
+          turn,
+        });
+        send({ type: "request", turnId: turn.id, requestId: q.id, steps: q.steps });
+        const result = await waiting.promise;
+        pending.delete(q.id);
+        turn.waiting = undefined;
+        turn.replying = false;
+        if (result.status === "cancelled") {
+          await api.patchGoal(id, { status: "paused" });
+          return "Goal paused";
+        }
+      }
+    }
+  } catch (error) {
+    if (turn.ownsGoal) await api.patchGoal(id, { status: "paused" }).catch(() => {});
+    throw error;
+  } finally {
+    turn.goal = false;
+  }
+}
+
+function context(turn, request, concurrent = false) {
+  return {
+    api,
+    session,
+    workspace,
+    version,
+    memory,
+    bunny,
+    turn,
+    concurrent,
+    taskServices,
+    model: turn.model,
+    attachments: request.attachments,
+    followGoal: (start) => followGoal(turn, start),
+  };
 }
 
 async function run(turn, request, model) {
@@ -412,19 +540,40 @@ async function run(turn, request, model) {
   const timer = setInterval(poll, 500);
   let terminal;
   try {
-    const plan = (await api.getSession(session.sessionId))?.interactionMode === "plan";
+    const cmd = parseCommand(request.text);
+    const ctx = context(turn, request);
+    if (cmd) {
+      const answer = await executeCommand(cmd, ctx);
+      if (answer !== undefined) {
+        notice(turn, answer);
+        terminal = { status: "succeeded", answer };
+        return;
+      }
+    }
+    const target = turn.target;
+    const plan = (await api.getSession(target.sessionId))?.interactionMode === "plan";
+    const content =
+      target === session ? await memory.content(ctx.content ?? request.text) : ctx.content;
     if (request.plan && !plan && !(await api.getPlanModeCapabilities()).entryEnabled)
       throw new Error("MiniMax Plan Mode is disabled");
     if (turn.stopped) return;
     const { outcome } = await coordinator.execute(
       {
         turnId: turn.id,
-        session: Promise.resolve(session),
-        content: request.text,
+        session: Promise.resolve(target),
+        content,
+        reviewRequest: ctx.reviewRequest,
+        displayContent: content === request.text ? undefined : request.text,
         attachments: request.attachments,
         clientIntent:
-          plan === !!request.plan ? undefined : request.plan ? "plan-entry" : "plan-exit",
-        workspace,
+          target !== session
+            ? undefined
+            : plan === !!request.plan
+              ? undefined
+              : request.plan
+                ? "plan-entry"
+                : "plan-exit",
+        workspace: target.workspaceDir ?? workspace,
         version,
         model,
       },
@@ -439,13 +588,13 @@ async function run(turn, request, model) {
     // ask_user ends the original native run. Only expose the question once
     // the continuation listener is in place, and keep T3's turn open.
     while (!turn.stopped) {
-      const agent = session.agentName ?? MINIMAX_CODE_DEFAULT_AGENT_NAME;
-      const q = await api.getPendingQuestionnaire(agent, session.sessionId);
+      const agent = turn.target.agentName ?? MINIMAX_CODE_DEFAULT_AGENT_NAME;
+      const q = await api.getPendingQuestionnaire(agent, target.sessionId);
       if (
         turn.stopped ||
         !q ||
         (q.requester?.runId && q.requester.runId !== turn.nativeId) ||
-        (q.requester?.sessionId && q.requester.sessionId !== session.sessionId)
+        (q.requester?.sessionId && q.requester.sessionId !== target.sessionId)
       )
         break;
       if (q.modePayload?.planReview?.markdown) {
@@ -473,6 +622,8 @@ async function run(turn, request, model) {
   } catch (error) {
     terminal = { status: "failed", error: errorText(error) };
   } finally {
+    turn.finishing = true;
+    await Promise.allSettled(turn.sides);
     clearInterval(timer);
     clearTimeout(turn.handoffTimer);
     await enqueue(() => syncTasks(turn));
@@ -483,6 +634,9 @@ async function run(turn, request, model) {
     send({
       type: "terminal",
       turnId: turn.id,
+      ...(turn.target === session && turn.nativeId !== turn.id
+        ? { historyTurnId: turn.nativeId }
+        : {}),
       ...(turn.failure
         ? { status: "failed", error: turn.failure }
         : turn.stopped
@@ -496,15 +650,15 @@ async function command(req) {
   switch (req.type) {
     case "open":
       return open(req);
+    case "snapshot":
+    case "fork":
+    case "rewind":
+      if (active || !req.sessionId) throw new Error("No idle MiniMax session");
+      return history(api, workspace, req);
     case "thread": {
       if (active || (tasks.size && req.sessionId !== session?.sessionId)) throw new Error("Busy");
       if (session && req.sessionId === session.sessionId) return session.sessionId;
-      const previous = req.sessionId ? await api.getSession(req.sessionId) : undefined;
-      if (
-        req.sessionId &&
-        (!previous?.workspaceDir || NodeFS.realpathSync(previous.workspaceDir) !== workspace)
-      )
-        throw new Error("MiniMax session unavailable in this workspace");
+      const previous = req.sessionId ? await inWorkspace(api, req.sessionId, workspace) : undefined;
       await checkAccess(req.model, req.sessionId);
       session =
         previous ?? (await api.createSession({ workspaceDir: workspace, title: "T3 Code" }));
@@ -530,7 +684,16 @@ async function command(req) {
         );
         if (!selected.enabled) throw new Error("Advisor disabled by MiniMax Code configuration");
       }
-      active = { id: req.turnId, nativeId: req.turnId, livingUi: req.livingUi === true };
+      active = {
+        target: session,
+        peers: new Map(),
+        sides: new Set(),
+        goalIds: new Set(),
+        model,
+        id: req.turnId,
+        nativeId: req.turnId,
+        livingUi: req.livingUi === true,
+      };
       void run(active, req, model);
       return;
     }
@@ -545,8 +708,21 @@ async function command(req) {
       if (!active || req.turnId !== active.id) throw new Error("Turn ended");
       if (req.type === "reply") return respond(req);
       if (req.type === "abort") return stop(active);
+      const cmd = parseCommand(req.text);
+      if (cmd) {
+        const turn = active;
+        if (turn.finishing || turn.stopped) throw new Error("Turn ended");
+        const side = executeCommand(cmd, context(turn, req, true))
+          .then(
+            (result) => notice(turn, result),
+            (e) => notice(turn, errorText(e)),
+          )
+          .finally(() => turn.sides.delete(side));
+        turn.sides.add(side);
+        return;
+      }
       return api.steer({
-        sessionId: session.sessionId,
+        sessionId: active.target.sessionId,
         source: "api",
         message: { content: req.text, attachments: req.attachments },
         producerId: "t3code",
@@ -581,12 +757,28 @@ async function shutdown() {
   try {
     watching.abort();
     clearTimeout(taskTimer);
+    if (active) await stop(active).catch(() => {});
     await coordinator?.abort();
     if (runtime) await shutdownTuiRuntime(runtime);
   } finally {
     process.exit(0);
   }
 }
-lines.on("close", () => void chain.finally(shutdown));
+if (["--catalog", "--usage"].includes(process.argv[2])) {
+  chain = open({ mode: "approval-required", catalog: true })
+    .then(async () =>
+      send(
+        process.argv[2] === "--usage"
+          ? quota(
+              await api.getAccountStatus(undefined, {
+                includeMembership: true,
+                forceRefresh: true,
+              }),
+            )
+          : await catalog(api),
+      ),
+    )
+    .finally(shutdown);
+} else lines.on("close", () => void chain.finally(shutdown));
 process.once("SIGTERM", shutdown);
 process.once("SIGINT", shutdown);

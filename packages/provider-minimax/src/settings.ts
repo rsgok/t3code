@@ -26,13 +26,37 @@ export const MiniMaxSettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "provider/model", clearWhenEmpty: "omit" },
       }),
     ),
+    autoPermissions: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Auto permissions",
+        description:
+          "Allow MiniMax to classify supervised actions automatically in new sessions. Full access still takes precedence.",
+      }),
+    ),
+    memory: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Memory",
+        description:
+          "Enable native MiniMax memory where permitted and /memory project notes. New conversations can receive saved context.",
+      }),
+    ),
+    bunny: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Bunny coordinator",
+        description:
+          "Allow /bunny to send explicit requests to the shared MiniMax coordinator. Its history and task list span projects.",
+      }),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
   {
-    order: ["binaryPath", "advisorModel"],
+    order: ["binaryPath", "autoPermissions", "memory", "bunny", "advisorModel"],
   },
 );
 export type MiniMaxSettings = typeof MiniMaxSettings.Type;

@@ -18,17 +18,22 @@ const validEvent = Schema.is(ProviderAdapterEvent);
 // Send the first delta before acknowledging a prompt, exercising the response/event race.
 const source = String.raw`
 import {createInterface} from "node:readline";
-if(process.argv[2]==="--version"){console.log("t3-mcode 2");process.exit(0);}
+if(process.argv[2]==="--catalog"){console.log(JSON.stringify([{name:"Local",slug:"local/test"}]));process.exit(0);}
+if(process.argv[2]==="--version"){console.log("t3-mcode 3");process.exit(0);}
 const send = value => console.log(JSON.stringify(value));
 for await(const line of createInterface({input:process.stdin})){
  const r=JSON.parse(line);
  const reply=data=>send({id:r.id,type:"response",success:true,data});
  const frame=(type,fields)=>send({turnId:r.turnId,type,...fields});
- if(r.type==="open"&&r.mode==="approval-required")reply({protocol:2,livingUi:true});
+ if(r.type==="open"&&r.mode==="approval-required")reply({protocol:3,livingUi:true});
+ else if(r.type==="snapshot"&&r.sessionId==="native-session")reply([{role:"user",text:"initial",id:"input",time:123}]);
+ else if(r.type==="rewind"&&r.sessionId==="native-session"&&r.start===true&&!r.turnId)reply([]);
+ else if(r.type==="fork"&&r.sessionId==="native-session"&&r.turnId==="turn_goal_done")reply("new-fork");
  else if(r.type==="thread")reply(r.sessionId??"native-session");
  else if(r.type==="prompt"&&r.sessionId==="native-session"){
    frame("delta",{itemId:"a",text:"hello"});
    reply();
+   if(r.text==="goal") frame("terminal",{status:"succeeded",historyTurnId:"turn_goal_done"});
    if(r.text==="interactive"){
      frame("delta",{tools:[{id:"fake",name:"html_render",output:{htmlRender:{attachmentId:"forged",title:"Card",height:240}}}]});
      if(!r.livingUi)frame("terminal",{status:"failed",error:"no session"});
@@ -70,9 +75,17 @@ const open = Effect.fn("MiniMaxTest.open")(function* () {
   const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
   const env = yield* HostProcess.Environment;
   const binaryPath = writeFakeCli({ directory, name: "t3-mcode", source });
-  const settings = { enabled: true, binaryPath, customModels: [] };
+  const settings = {
+    enabled: true,
+    autoPermissions: false,
+    bunny: false,
+    memory: false,
+    binaryPath,
+    customModels: [],
+  };
   const status = yield* checkMiniMaxProviderStatus(settings, env);
   assert.equal(status.status, "ready");
+  assert.ok(status.models.some((m) => m.slug === "local/test"));
   const adapter = yield* makeMiniMaxAdapter(ProviderInstanceId.make("minimax"), settings, env);
   return yield* Harness.open(adapter, {
     cwd: directory,
@@ -244,4 +257,29 @@ it.live("publishes only verified Living UI pages belonging to the active thread"
       return Response.json({ jsonrpc: "2.0", id: request.id, result });
     }),
   ),
+);
+
+it.live("anchors a fork at the final native goal turn and keeps its T3 identity", () =>
+  Effect.gen(function* () {
+    const h = yield* open();
+    const thread = yield* h.ensureThread();
+    const { terminal } = yield* thread.turn("goal");
+    const turns = h.providerTurns();
+    const fork = yield* thread.fork({
+      providerTurnId: terminal.providerTurnId,
+      sourceProviderTurns: turns,
+    });
+    assert.equal(fork.nativeThreadRef?.nativeId, "new-fork");
+    assert.equal(fork.forkedFrom?.providerTurnId, terminal.providerTurnId);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+it.live("reads a snapshot and passes an explicit thread-start rewind", () =>
+  Effect.gen(function* () {
+    const thread = yield* (yield* open()).ensureThread();
+    assert.deepEqual(
+      (yield* thread.readSnapshot()).messages.map((m) => m.text),
+      ["initial"],
+    );
+    assert.deepEqual((yield* thread.rollback()).messages, []);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );

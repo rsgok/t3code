@@ -66,8 +66,18 @@ class Timeout extends Schema.TaggedError<Timeout>()("MiniMaxTimeout", {
   }
 }
 const connect = makeStdioRpc("t3-mcode", RpcError, Timeout);
+const isSnapshot = Schema.is(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      role: Schema.Literals(["user", "assistant"]),
+      text: Schema.String,
+      time: Schema.Number,
+    }),
+  ),
+);
 const isHello = Schema.is(
-  Schema.Struct({ protocol: Schema.Literal(2), livingUi: Schema.optional(Schema.Boolean) }),
+  Schema.Struct({ protocol: Schema.Literal(3), livingUi: Schema.optional(Schema.Boolean) }),
 );
 const optionalText = Schema.optional(Schema.String);
 const Tool = Schema.Struct({
@@ -139,6 +149,7 @@ const Frame = Schema.Union([
     turnId: Schema.String,
     status: Schema.String,
     plan: optionalText,
+    historyTurnId: optionalText,
     answer: Schema.optional(Schema.NullOr(Schema.String)),
     error: optionalText,
   }),
@@ -237,7 +248,14 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           Effect.mapError((e) => error(e.message)),
         );
       const advisor = settings.advisorModel?.trim() || undefined;
-      const hello = yield* rpc({ type: "open", mode: runtimePolicy.runtimeMode, advisor });
+      const hello = yield* rpc({
+        type: "open",
+        mode: runtimePolicy.runtimeMode,
+        advisor,
+        autoPermissions: settings.autoPermissions,
+        memory: settings.memory,
+        bunny: settings.bunny,
+      });
       if (!isHello(hello)) return yield* error("Unsupported MiniMax bridge version");
       const now = yield* DateTime.now;
       let session: OrchestrationV2ProviderSession = {
@@ -947,7 +965,14 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
                     : null,
                 }
               : null;
-          t.entity = { ...t.entity, status, completedAt: at };
+          // A goal or questionnaire may finish on a later native turn. Anchor
+          // history operations there while keeping the T3 run identity stable.
+          t.entity = {
+            ...t.entity,
+            status,
+            completedAt: at,
+            ...(frame.historyTurnId ? { nativeTurnRef: ref(frame.historyTurnId) } : {}),
+          };
           yield* update(t, false, at, failure?.message ?? null);
           active = undefined;
           yield* emit({
@@ -1034,6 +1059,105 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         });
         return { text, ...(attachments.length ? { attachments } : {}) };
       });
+      const startTurn = (opts: Adapter.ProviderAdapterTurnInput, compact = false) =>
+        serial(
+          Effect.gen(function* () {
+            const sessionId = thread?.nativeThreadRef?.nativeId;
+            if (
+              active ||
+              !sessionId ||
+              opts.providerThread.id !== thread?.id ||
+              opts.runtimePolicy.runtimeMode !== runtimePolicy.runtimeMode
+            )
+              return yield* error("No matching idle MiniMax session");
+            const content = compact ? { text: "/compact" } : yield* prompt(opts.message);
+            const nativeId = "turn_" + (yield* secureRandom.uuidV7());
+            const at = yield* DateTime.now;
+            const entity: OrchestrationV2ProviderTurn = {
+              id: ids.derive.providerTurn({ driver, nativeTurnId: nativeId }),
+              providerThreadId: opts.providerThread.id,
+              nodeId: opts.rootNodeId,
+              runAttemptId: opts.attemptId,
+              nativeTurnRef: ref(nativeId),
+              nativeThreadRef: ref(sessionId),
+              ordinal: opts.providerTurnOrdinal,
+              status: "running",
+              startedAt: at,
+              completedAt: null,
+            };
+            if (opts.onPromptOffer) yield* opts.onPromptOffer;
+            yield* rpc({
+              type: "prompt",
+              livingUi:
+                hello.livingUi === true &&
+                (yield* sessions.read(opts.threadId))?.providerInstanceId === instanceId,
+              sessionId,
+              turnId: nativeId,
+              ...content,
+              advisor,
+              plan:
+                opts.runtimePolicy.interactionMode === "plan" ||
+                opts.modelSelection.options?.some((o) => o.id === "mode" && o.value === "plan") ===
+                  true ||
+                /^\s*\/plan(?:\s|$)/i.test(opts.message.text),
+              model: opts.modelSelection.model,
+            }).pipe(Effect.onInterrupt(() => connection.terminate));
+            active = {
+              input: opts,
+              nativeId,
+              entity,
+              items: new Map(),
+              pending: new Map(),
+              interrupted: yield* Deferred.make<void>(),
+              ordinal: opts.providerTurnOrdinal * 100,
+            };
+            yield* update(active, true, at);
+          }),
+        );
+      const snapshot = Effect.fn("MiniMax.history")(function* (
+        providerThread: OrchestrationV2ProviderThread,
+        target?: Adapter.ProviderAdapterRollbackTarget,
+      ) {
+        const sessionId = providerThread.nativeThreadRef?.nativeId;
+        if (!sessionId || active) return yield* error("MiniMax history requires an idle thread");
+        const turnId =
+          target?.type === "provider_turn"
+            ? target.providerTurn.nativeTurnRef?.nativeId
+            : undefined;
+        if (
+          target?.type === "provider_turn" &&
+          (!turnId || target.providerTurn.providerThreadId !== providerThread.id)
+        )
+          return yield* error("Missing MiniMax rewind point");
+        const rows = yield* rpc({
+          type: target ? "rewind" : "snapshot",
+          sessionId,
+          turnId,
+          start: target?.type === "thread_start",
+        });
+        if (!isSnapshot(rows)) return yield* error("Invalid MiniMax snapshot");
+        const messages = rows.map((row) => {
+          const at = row.time > 0 ? DateTime.makeUnsafe(row.time) : providerThread.createdAt;
+          return {
+            id: ids.derive.messageFromProviderItem({
+              driver,
+              nativeItemId: sessionId + ":" + row.id,
+            }),
+            threadId: providerThread.appThreadId ?? input.threadId,
+            runId: null,
+            nodeId: null,
+            role: row.role,
+            text: row.text,
+            attachments: [],
+            streaming: false,
+            createdBy: row.role === "user" ? ("user" as const) : ("agent" as const),
+            creationSource: "provider" as const,
+            createdAt: at,
+            updatedAt: at,
+          };
+        });
+        return { providerThread, messages, runtimeRequests: [] };
+      });
       const runtime: Adapter.ProviderAdapterSessionRuntime = {
         driver,
         instanceId,
@@ -1055,62 +1179,8 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
               runtimePolicy: opts.runtimePolicy ?? runtimePolicy,
             }),
           ),
-        startTurn: (opts) =>
-          serial(
-            Effect.gen(function* () {
-              const sessionId = thread?.nativeThreadRef?.nativeId;
-              if (
-                active ||
-                !sessionId ||
-                opts.providerThread.id !== thread?.id ||
-                opts.runtimePolicy.runtimeMode !== runtimePolicy.runtimeMode
-              )
-                return yield* error("No matching idle MiniMax session");
-              const content = yield* prompt(opts.message);
-              const nativeId = "turn_" + (yield* secureRandom.uuidV7());
-              const at = yield* DateTime.now;
-              const entity: OrchestrationV2ProviderTurn = {
-                id: ids.derive.providerTurn({ driver, nativeTurnId: nativeId }),
-                providerThreadId: opts.providerThread.id,
-                nodeId: opts.rootNodeId,
-                runAttemptId: opts.attemptId,
-                nativeTurnRef: ref(nativeId),
-                nativeThreadRef: ref(sessionId),
-                ordinal: opts.providerTurnOrdinal,
-                status: "running",
-                startedAt: at,
-                completedAt: null,
-              };
-              if (opts.onPromptOffer) yield* opts.onPromptOffer;
-              yield* rpc({
-                type: "prompt",
-                livingUi:
-                  hello.livingUi === true &&
-                  (yield* sessions.read(opts.threadId))?.providerInstanceId === instanceId,
-                sessionId,
-                turnId: nativeId,
-                ...content,
-                advisor,
-                plan:
-                  opts.runtimePolicy.interactionMode === "plan" ||
-                  opts.modelSelection.options?.some(
-                    (o) => o.id === "mode" && o.value === "plan",
-                  ) === true ||
-                  /^\s*\/plan(?:\s|$)/i.test(opts.message.text),
-                model: opts.modelSelection.model,
-              }).pipe(Effect.onInterrupt(() => connection.terminate));
-              active = {
-                input: opts,
-                nativeId,
-                entity,
-                items: new Map(),
-                pending: new Map(),
-                interrupted: yield* Deferred.make<void>(),
-                ordinal: opts.providerTurnOrdinal * 100,
-              };
-              yield* update(active, true, at);
-            }),
-          ),
+        startTurn: (opts) => startTurn(opts),
+        compactThread: (opts) => startTurn(opts, true),
         steerTurn: (opts) =>
           serial(
             Effect.gen(function* () {
@@ -1167,9 +1237,48 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
               yield* interaction(t, p, "resolved", yield* DateTime.now);
             }),
           ),
-        readThreadSnapshot: () => Effect.fail(error("Native snapshot unavailable")),
-        rollbackThread: () => Effect.fail(error("MiniMax rollback unavailable")),
-        forkThread: () => Effect.fail(error("MiniMax fork unavailable")),
+        readThreadSnapshot: (opts) => serial(snapshot(opts.providerThread)),
+        rollbackThread: (opts) => serial(snapshot(opts.providerThread, opts.target)),
+        forkThread: (opts) =>
+          serial(
+            Effect.gen(function* () {
+              const source = opts.sourceProviderThread;
+              const sessionId = source.nativeThreadRef?.nativeId;
+              if (!sessionId || active) return yield* error("MiniMax fork requires an idle source");
+              const turnId = opts.sourceProviderTurns?.find(
+                (t) => t.id === opts.providerTurnId && t.providerThreadId === source.id,
+              )?.nativeTurnRef?.nativeId;
+              if (opts.providerTurnId && !turnId) return yield* error("Missing MiniMax fork point");
+              const id = yield* rpc({ type: "fork", sessionId, turnId });
+              if (typeof id !== "string" || !id || id === sessionId)
+                return yield* error("Invalid MiniMax fork identity");
+              const at = yield* DateTime.now;
+              return yield* register({
+                threadId: opts.targetThreadId,
+                modelSelection: opts.modelSelection ?? input.modelSelection,
+                runtimePolicy: opts.runtimePolicy ?? input.runtimePolicy,
+                existingProviderThread: {
+                  ...source,
+                  id: ids.derive.providerThread({ driver, nativeThreadId: instanceId + ":" + id }),
+                  providerSessionId,
+                  appThreadId: opts.targetThreadId,
+                  ownerNodeId: opts.ownerNodeId ?? null,
+                  nativeThreadRef: ref(id),
+                  nativeConversationHeadRef: null,
+                  firstRunOrdinal: null,
+                  lastRunOrdinal: null,
+                  handoffIds: [],
+                  pendingBackgroundTasks: [],
+                  forkedFrom: {
+                    providerThreadId: source.id,
+                    ...(opts.providerTurnId ? { providerTurnId: opts.providerTurnId } : {}),
+                  },
+                  createdAt: at,
+                  updatedAt: at,
+                },
+              });
+            }),
+          ),
       };
       return runtime;
     }),

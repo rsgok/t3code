@@ -7,7 +7,7 @@ export const t3Plugin = {
     build.onLoad(
       {
         filter:
-          /\/(llm-retry|embedded-host|local-turn-tool-catalog|local-turn-tool-ptc-policy)\.ts$/,
+          /\/(llm-retry|embedded-host|background-task\/service|local-turn-tool-catalog|local-turn-tool-ptc-policy)\.ts$/,
       },
       async ({ path }) => {
         let edits;
@@ -23,10 +23,28 @@ export const t3Plugin = {
             ["maxDelayMs: 30_000,", "maxDelayMs: 3_000,"],
             ["maxRetryElapsedMs: 300_000,", "maxRetryElapsedMs: 12_000,"],
           ];
+        } else if (path.endsWith("/local-runtime/src/background-task/service.ts")) {
+          // The TUI port lists shell jobs but only exposes stop for delegated agents.
+          // Reuse MiniMax's own task service and its session visibility checks.
+          edits = [
+            [
+              "    this.stopRuntime = options.stopRuntime;",
+              `    this.stopRuntime = options.stopRuntime;
+    globalThis.__t3Tasks?.(this);`,
+            ],
+          ];
         } else if (path.endsWith("/tui/src/runtime/embedded-host.ts")) {
           // Our distribution offers the runtime's open-source advisor on explicit opt-in.
           // Respect config.yaml opt-out and leave account access and all other features alone.
           edits = [
+            [
+              "      ...config.memory,\n      enabled: false,",
+              `      ...config.memory,
+      enabled: globalThis.__t3Memory === true && config.memory?.enabled === true,
+      ...(globalThis.__t3Memory === false ? {
+        v2: { ...config.memory?.v2, writeEnabled: false, recallEnabled: false },
+      } : {}),`,
+            ],
             [
               "advisor: isMcodeAdvisorAvailable(config.beta?.advisor, buildIdentity),",
               "advisor: globalThis.__t3Advisor === true && config.beta?.advisor !== false,",
