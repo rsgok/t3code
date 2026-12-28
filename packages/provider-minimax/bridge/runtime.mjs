@@ -1,5 +1,6 @@
 // Built as an additional entry point inside the pinned MiniMax Code source tree.
 // Keep stdout exclusively for the same LF-delimited request/response transport as Pi.
+import { livingUiTool } from "./t3-living-ui.mjs";
 import * as NodeReadline from "node:readline";
 import * as NodeFS from "node:fs";
 import * as NodeCrypto from "node:crypto";
@@ -23,10 +24,46 @@ let runtime, api, coordinator, session, active, closing;
 const pending = new Map();
 const errorText = (error) => (error instanceof Error ? error.message : String(error));
 
+const renders = new Map();
+function publishHtml(ctx, input, signal) {
+  const turn = active;
+  if (
+    !turn?.livingUi ||
+    turn.stopped ||
+    signal?.aborted ||
+    ctx.sessionId !== session?.sessionId ||
+    ctx.turnId !== turn.nativeId
+  )
+    return "Living UI needs an active T3 conversation.";
+  const id = NodeCrypto.randomUUID();
+  return new Promise((resolve) => {
+    const finish = (error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      renders.delete(id);
+      resolve(error);
+    };
+    const cancel = () => finish("HTML publication cancelled.");
+    const timer = setTimeout(() => finish("T3 did not confirm HTML publication."), 35000);
+    signal?.addEventListener("abort", cancel, { once: true });
+    renders.set(id, { turn, finish, cancel });
+    send({
+      type: "render",
+      turnId: turn.id,
+      requestId: id,
+      html: input.html,
+      title: input.title,
+      height: input.height,
+    });
+  });
+}
+
 async function open(request) {
   if (runtime) throw new Error("Already initialized");
   if (!["approval-required", "full-access"].includes(request.mode))
     throw new Error("Unsupported permission mode");
+  globalThis.__t3LivingUi = (id, Type) =>
+    active?.livingUi && id === session?.sessionId ? [livingUiTool(Type, publishHtml)] : [];
   globalThis.__t3Advisor = !!request.advisor;
   runtime = await createTuiRuntime({
     dataDir: await prepareTuiDataDir(),
@@ -47,7 +84,7 @@ async function open(request) {
     console.error(errorText(e));
     void shutdown();
   });
-  return { protocol: 2, version };
+  return { protocol: 2, version, livingUi: true };
 }
 
 async function checkAccess(model, sessionId) {
@@ -169,14 +206,16 @@ function present(turn, event, nativeId = turn.id) {
     itemId: m.messageId ?? m.id ?? nativeId,
     text: m.content,
     thinking: m.thinking,
-    tools: m.toolCalls?.map(({ id, name, input, output, status, error }) => ({
-      id,
-      name,
-      input,
-      output,
-      status,
-      error,
-    })),
+    tools: m.toolCalls
+      ?.filter((tool) => tool.name !== "html_render")
+      .map(({ id, name, input, output, status, error }) => ({
+        id,
+        name,
+        input,
+        output,
+        status,
+        error,
+      })),
   });
 }
 
@@ -350,6 +389,7 @@ async function watch() {
 
 async function stop(turn) {
   turn.stopped = true;
+  for (const render of renders.values()) if (render.turn === turn) render.cancel();
   if (turn.waiting) {
     for (const [id, entry] of pending) {
       if (entry.turn === turn && !entry.done)
@@ -437,6 +477,7 @@ async function run(turn, request, model) {
     clearTimeout(turn.handoffTimer);
     await enqueue(() => syncTasks(turn));
     await usage(turn).catch(() => {});
+    for (const render of renders.values()) if (render.turn === turn) render.cancel();
     active = undefined;
     pending.clear();
     send({
@@ -489,8 +530,13 @@ async function command(req) {
         );
         if (!selected.enabled) throw new Error("Advisor disabled by MiniMax Code configuration");
       }
-      active = { id: req.turnId, nativeId: req.turnId };
+      active = { id: req.turnId, nativeId: req.turnId, livingUi: req.livingUi === true };
       void run(active, req, model);
+      return;
+    }
+    case "render_result": {
+      const pendingRender = renders.get(req.requestId);
+      if (pendingRender && pendingRender.turn.id === req.turnId) pendingRender.finish(req.error);
       return;
     }
     case "reply":

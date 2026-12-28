@@ -17,6 +17,14 @@ Choose **Settings → Providers → Add provider → MiniMax Code**. The status 
 
 If the profile needs authentication, use `~/.local/bin/t3-mcode login`. The launcher forwards login and provider management to the bundled official CLI. Use `~/.local/bin/t3-mcode provider list` to inspect configured providers. The default model follows MiniMax. Add explicit models in T3 with the runtime's `provider/model` ID, such as `custom_provider:my-relay/my-model`.
 
+## Living UI
+
+Ask MiniMax for a working calculator, chart or other interactive component in the chat. The native `html_render` tool is available in the active T3 conversation with or without MiniMax programmatic tool calling. It sends a complete HTML document to T3's existing renderer. No separate server, ACP configuration or additional model is needed.
+
+T3 saves each published page as a thread attachment. Its existing sandbox handles inline interaction and full-screen viewing. Reopening the thread restores the page. Refreshing or opening a separate full-screen view starts the component from its initial state. Button clicks stay inside the component and do not send messages to the agent.
+
+The T3 server keeps its own thread credentials, checks publication permissions and accepts only inline markup from the bridge. Use self-contained CSS and scripts. Update the bridge alongside the desktop app to enable this tool on existing installations.
+
 ## Behavior
 
 - Supervised delegates to MiniMax's Ask policy. MiniMax can permit actions within the workspace automatically. A T3 approval grants the current request once. Full access selects MiniMax's process-local bypass mode. Neither mode changes the saved profile.

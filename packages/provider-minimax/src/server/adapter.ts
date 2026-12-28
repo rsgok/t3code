@@ -8,6 +8,9 @@ import type {
   OrchestrationV2ExecutionNode,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
+import { RenderFrame, publishLivingUi } from "./livingUi.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -23,6 +26,8 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import { makeStdioRpc } from "@t3tools/provider-core/server/stdioRpc";
 import { AgentScope, createScopeStopper, trackAgentProcess } from "@t3tools/shared/AgentScope";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -61,7 +66,9 @@ class Timeout extends Schema.TaggedError<Timeout>()("MiniMaxTimeout", {
   }
 }
 const connect = makeStdioRpc("t3-mcode", RpcError, Timeout);
-const isHello = Schema.is(Schema.Struct({ protocol: Schema.Literal(2) }));
+const isHello = Schema.is(
+  Schema.Struct({ protocol: Schema.Literal(2), livingUi: Schema.optional(Schema.Boolean) }),
+);
 const optionalText = Schema.optional(Schema.String);
 const Tool = Schema.Struct({
   id: optionalText,
@@ -91,6 +98,7 @@ const Task = Schema.Struct({
   result: optionalText,
 });
 const Frame = Schema.Union([
+  RenderFrame,
   Task,
   Schema.Struct({ type: Schema.Literal("settled"), turnId: Schema.String, taskId: Schema.String }),
   Schema.Struct({
@@ -157,10 +165,12 @@ interface Turn {
   entity: OrchestrationV2ProviderTurn;
   items: Map<string, Item>;
   pending: Map<string, Pending>;
+  interrupted: Deferred.Deferred<void>;
   ordinal: number;
 }
 export type MiniMaxAdapterDriverEnv =
   | SecureRandom.SecureRandom
+  | McpProviderSessions.McpProviderSessions
   | IdAllocator.IdAllocatorV2
   | ProviderHost.ProviderHost
   | ChildProcessSpawner.ChildProcessSpawner;
@@ -171,6 +181,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
   environment: NodeJS.ProcessEnv,
 ) {
   const ids = yield* IdAllocator.IdAllocatorV2;
+  const sessions = yield* McpProviderSessions.McpProviderSessions;
   const host = yield* ProviderHost.ProviderHost;
   const agentScope = yield* AgentScope;
   const secureRandom = yield* SecureRandom.SecureRandom;
@@ -659,7 +670,41 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
             },
           });
       });
-      const handle = Effect.fnUntraced(function* (frame: typeof Frame.Type) {
+      const render = Effect.fn("MiniMax.render")(function* (frame: typeof RenderFrame.Type) {
+        const turn = active;
+        if (!turn || frame.turnId !== turn.nativeId) return;
+        const sessionConfig = yield* sessions.read(turn.input.threadId);
+        const result =
+          hello.livingUi && sessionConfig?.providerInstanceId === instanceId
+            ? yield* Effect.raceFirst(
+                publishLivingUi(sessions, turn.input.threadId, sessionConfig, frame),
+                Deferred.await(turn.interrupted),
+              )
+            : { error: "Living UI is unavailable in this session." };
+        yield* serial(
+          Effect.gen(function* () {
+            if (!result || active !== turn || (yield* Deferred.isDone(turn.interrupted))) return;
+            const at = yield* DateTime.now;
+            const it = item(turn, "tool_call", "living-ui:" + frame.requestId, at);
+            const failure = "error" in result ? result.error : undefined;
+            it.tool = {
+              name: "t3-code." + HTML_RENDER_TOOL_NAME,
+              input: { title: frame.title, height: frame.height },
+              ...("page" in result ? { output: { htmlRender: result.page } } : { error: failure }),
+            };
+            yield* publish(turn, it, at, failure ? "failed" : "completed");
+            yield* rpc({
+              type: "render_result",
+              turnId: frame.turnId,
+              requestId: frame.requestId,
+              error: failure,
+            });
+          }),
+        );
+      });
+      const handle = Effect.fnUntraced(function* (
+        frame: Exclude<typeof Frame.Type, typeof RenderFrame.Type>,
+      ) {
         const t =
           active?.nativeId === frame.turnId
             ? active
@@ -931,7 +976,8 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           yield* publish(t, it, at, frame.type === "message" ? "completed" : "running");
         }
         for (const tool of frame.tools ?? []) {
-          if (!tool.id) continue;
+          // The trusted publication callback above is the only source of HTML references.
+          if (!tool.id || resolveT3McpToolId(tool.name) === HTML_RENDER_TOOL_NAME) continue;
           const it = item(t, "tool_call", tool.id, at);
           if (it.done) continue;
           it.tool = { ...it.tool, ...tool, input: tool.input ?? it.tool?.input };
@@ -950,8 +996,16 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         }
       });
       yield* Stream.fromQueue(connection.events).pipe(
-        Stream.runForEach((record) =>
-          decodeFrame(record).pipe(Effect.flatMap((frame) => serial(handle(frame)))),
+        Stream.runForEach(
+          Effect.fnUntraced(function* (record) {
+            const frame = yield* decodeFrame(record);
+            if (frame.type === "render") {
+              // Wait for the prompt RPC to establish ownership. Leave interrupt
+              // and approval RPCs available while T3 measures and saves the page.
+              const current = yield* serial(Effect.sync(() => active?.nativeId === frame.turnId));
+              if (current) yield* render(frame);
+            } else yield* serial(handle(frame));
+          }),
         ),
         Effect.catch((e) => Queue.fail(events, error(e.message))),
         Effect.forkIn(scope),
@@ -1030,6 +1084,9 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
               if (opts.onPromptOffer) yield* opts.onPromptOffer;
               yield* rpc({
                 type: "prompt",
+                livingUi:
+                  hello.livingUi === true &&
+                  (yield* sessions.read(opts.threadId))?.providerInstanceId === instanceId,
                 sessionId,
                 turnId: nativeId,
                 ...content,
@@ -1048,6 +1105,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
                 entity,
                 items: new Map(),
                 pending: new Map(),
+                interrupted: yield* Deferred.make<void>(),
                 ordinal: opts.providerTurnOrdinal * 100,
               };
               yield* update(active, true, at);
@@ -1076,8 +1134,10 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
         interruptTurn: (opts) =>
           serial(
             Effect.gen(function* () {
-              if (active?.entity.id === opts.providerTurnId)
+              if (active?.entity.id === opts.providerTurnId) {
+                yield* Deferred.succeed(active.interrupted, undefined);
                 yield* rpc({ type: "abort", turnId: active.nativeId });
+              }
             }),
           ),
         respondToRuntimeRequest: (opts) =>

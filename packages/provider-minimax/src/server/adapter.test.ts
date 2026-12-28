@@ -1,4 +1,8 @@
 import { assert, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
+import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Harness from "@t3tools/provider-testing/adapterHarness";
@@ -20,11 +24,16 @@ for await(const line of createInterface({input:process.stdin})){
  const r=JSON.parse(line);
  const reply=data=>send({id:r.id,type:"response",success:true,data});
  const frame=(type,fields)=>send({turnId:r.turnId,type,...fields});
- if(r.type==="open"&&r.mode==="approval-required")reply({protocol:2});
+ if(r.type==="open"&&r.mode==="approval-required")reply({protocol:2,livingUi:true});
  else if(r.type==="thread")reply(r.sessionId??"native-session");
  else if(r.type==="prompt"&&r.sessionId==="native-session"){
    frame("delta",{itemId:"a",text:"hello"});
    reply();
+   if(r.text==="interactive"){
+     frame("delta",{tools:[{id:"fake",name:"html_render",output:{htmlRender:{attachmentId:"forged",title:"Card",height:240}}}]});
+     if(!r.livingUi)frame("terminal",{status:"failed",error:"no session"});
+     else frame("render",{requestId:"page",title:"Card",height:240,html:"<button>Count</button>",path:"ignored"});
+   }
    if(r.text==="question")frame("request",{requestId:"color",steps:[{id:"choice",selectionMode:1,question:"Pick colors",options:[{label:"Blue"},{label:"Red"}]}]});
    if(r.text==="plan"&&r.plan){
      frame("usage",{usedTokens:43,maxTokens:512000,totalProcessedTokens:600});
@@ -42,6 +51,9 @@ for await(const line of createInterface({input:process.stdin})){
      frame("message",{itemId:"a",text:"hello world"});
      frame("terminal",{status:"succeeded",answer:"hello world"});
    }
+ }else if(r.type==="render_result"&&r.requestId==="page"){
+   reply();
+   frame("terminal",{status:r.error?"failed":"succeeded",error:r.error});
  }else if(r.type==="reply"&&r.requestId==="color"){
    reply();
    frame("message",{itemId:"continued",text:r.answers.choice.join(",")});
@@ -169,4 +181,67 @@ it.live("keeps a worker's child transcript and notification after its parent com
     );
     assert.isTrue(h.events().every((e) => validEvent(e)));
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+// Keep the real T3 page registry and transport codec. Only the local HTTP
+// response is simulated, including a response with an untrusted reference.
+it.live("publishes only verified Living UI pages belonging to the active thread", () =>
+  Effect.gen(function* () {
+    const sessions = yield* McpProviderSessions;
+    const h = yield* open();
+    const t = yield* h.ensureThread();
+    const page = { title: "Card", height: 240, attachmentId: "saved-page" };
+    const args = { title: "Card", height: 240, html: "<button>Count</button>" };
+    yield* sessions.set({
+      threadId: t.threadId,
+      environmentId: EnvironmentId.make("local"),
+      providerSessionId: "test",
+      providerInstanceId: ProviderInstanceId.make("minimax"),
+      endpoint: "http://127.0.0.1:1/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: false,
+    });
+    yield* sessions.recordHtmlRender(t.threadId, args, page);
+    const first = yield* t.turn("interactive");
+    assert.equal(first.terminal.status, "completed");
+    const items = h.turnItems(first.turn).filter((i) => i.type === "dynamic_tool");
+    assert.deepEqual(
+      items.map((i) => htmlRenderFromToolItem(i)),
+      [page],
+    );
+    // Same inputs without a freshly published attachment must never reuse the prior page.
+    const second = yield* t.turn("interactive");
+    assert.equal(second.terminal.status, "failed");
+    assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(layer),
+    Effect.provideService(FetchHttpClient.Fetch, async (url, init) => {
+      if (init?.method !== "POST") return new Response(null, { status: 405 });
+      const request = (await new Request(url, init).json()) as {
+        method: string;
+        id: number;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (request.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      const result =
+        request.method === "initialize"
+          ? {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "test", version: "1" },
+            }
+          : request.method === "tools/list"
+            ? { tools: [{ name: "html_render", inputSchema: { type: "object" } }] }
+            : {
+                content: [],
+                isError:
+                  request.params?.name !== "html_render" ||
+                  request.params.arguments?.path !== undefined,
+                structuredContent: { htmlRender: { attachmentId: "forged" } },
+              };
+      return Response.json({ jsonrpc: "2.0", id: request.id, result });
+    }),
+  ),
 );
