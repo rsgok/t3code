@@ -4,6 +4,45 @@ T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provid
 
 You can think of T3 Code as an open source "bring-your-own-subscription" alternative to apps like Claude Desktop, Codex App, Cursor Glass and Conductor.
 
+## Decisions in this fork
+
+This fork is evolving into an open, general-purpose agent workspace while retaining professional coding tools. Project and Bot are equal starting points (P7, G2). For affected workflows, check that users can start from either one without configuring the other first. When both refer to the same work, preserve its identity and access boundaries. Contact-first navigation (P6) applies within the Bot entry point.
+
+For T3 project workflows (P20, G2), give every Project a workspace root at creation. A name alone should create an ordinary project with a dedicated T3-managed folder and no Git initialization by default. Let users open or change the folder, or start directly in an existing repository. Save generated files in the project's workspace by default. Keep project identity, conversations, and T3 project memory tied to `ProjectId` across folder changes. Verify file location and provider-native memory separately.
+
+For T3 Bot work outside a Project (P21, G2), give each Bot a distinct persistent workspace across conversations. T3 manages access, storage lifecycle, browsing, search, and links from tasks to deliverables. Let the Bot organize files within its permissions and the user's preferences. Never require a folder per task or infer access from directory layout. Verify that users can find deliverables across different layouts and that project work still follows P20.
+
+For Bot file deliveries (P22, G2), links in older messages open the latest saved contents of the same file. Do not create snapshots or version history per delivery. Recheck access and file identity on open. Follow verified renames and moves. If the file is unavailable or its identity is uncertain, show that state and avoid stale previews or same-name replacements. Preserve existing Git and checkpoint behavior.
+
+When designing T3 Bot file deletion (P23, G2), a Bot may decide to delete a delivered file when existing permissions cover that file and action. Delivery alone adds no approval step. Honor retention instructions, revocations, and provider restrictions. Keep the delivery record and distinguish confirmed deletion from an access failure. This product rule grants no permission to delete files during repository work.
+
+When integrating upstream changes (P19), keep provider adapters, remote connectivity, cross-device sync, security, performance, and infrastructure current while preserving local providers such as MiniMax. Prefer upstream coding and engineering tools. Make independent product decisions for Bots, memory, collaboration, navigation, and the workspace. For mixed changes, reuse compatible parts and adapt interfaces to preserve confirmed behavior. Explain any divergence and verify both the upstream improvement and affected local outcomes (G1–G4).
+
+For product memory decisions (P8, P9, G3), distinguish User, Bot, and Project ownership from permission to use a memory in the current context. Reading a memory does not transfer ownership. T3 manages product memory across providers while preserving each provider's native memory capabilities. Check continuity and isolation when switching assistants, projects, or providers. Verify what T3 supplies separately from history handoffs and the provider's own recall.
+
+For T3 product memory writes (P10), honor explicit requests within scope. Repeated preferences, Bot methods, and verifiable project progress can be learned automatically. Require user confirmation for principles, long-term goals, and major decisions, and explicit permission before saving sensitive personal information. Users must be able to inspect, trace, edit, and delete saved memories.
+
+When designing how T3 resolves conflicting, overridable preferences (P11), use the current explicit instruction, then Project, User, Bot, and finally product defaults. Skip inapplicable scopes. A one-off request leaves stored preferences intact. Permissions, safety requirements, and confirmed mandatory constraints remain binding. Pause the affected action and ask the user to resolve a material conflict within those limits.
+
+For T3 Bot collaboration (P12, G4), any authorized Bot can choose collaborators, delegate, and summarize. The primary Bot coordinates by default. Require user confirmation before expanding permissions, sharing sensitive information, or exceeding the approved budget. Keep delegation visible and let users intervene, reassign, or stop work. Bound recursion and prevent delegation from widening access or resetting the budget.
+
+For context sharing between T3 Bots (P13, G4), start with the goal, constraints, necessary background, and expected result. Let collaborators use relevant authorized project memory, retrieve permitted history, or ask the sender for missing details. Check access at retrieval and keep private conversations, other projects' memories, and sensitive data isolated by default. Let users verify who received what, distinguishing references from actual reads and denied requests.
+
+For T3 Bot invitations (P14, G4), use the task's Project authorization regardless of entry point. For tasks outside a Project, use the user's personal collaboration permissions. Before inviting or briefing a Bot outside that scope, let the user allow this task only, allow future invitations in that context, or decline. Permission to participate grants no additional data access, tool access, or budget.
+
+For T3 Bot collaboration UX (P15, G4), keep assignments, key progress, pending decisions, and the consolidated result in the originating conversation. Let users expand each Bot's work, ask it directly, and adjust assignments. Delegation alone never creates a group chat. When the user starts a group discussion, preserve the task and enforce P13 and P14 before sharing context or inviting participants.
+
+For T3 group chats (P16, P17, G4), each group has one user-replaceable coordinator Bot. T3 routes explicit mentions and direct replies first. Only mentioned members answer an explicit mention. For ordinary untargeted questions, the coordinator selects one lead and any relevant contributors. Contributors decide independently whether to add information, dissent, or flag risks. Count silent participation toward usage and skip model calls for unselected members. Honor explicit requests for everyone to participate within permissions and budget. The coordinator summarizes group discussions. Changing one group's coordinator leaves the personal primary Bot, other groups, and permissions intact.
+
+For T3 group discussions (P18, G4), the coordinator closes on consensus, preserves unresolved differences when arguments repeat, and pursues new evidence within scope. Leave value judgments to the user. T3 enforces round, call, and budget limits independently. At any limit, stop new calls, show progress and open issues from existing records, and ask before continuing. Users can intervene or stop at any time. Validate default limits with evidence.
+
+Before choosing a product direction, architecture, UX tradeoff, or acceptance criterion, read the relevant [principles](PRINCIPLES.md), [goals](GOALS.md), and subsystem guidance. Look for prior evidence in [research](research/README.md). Use `$design-principles` for tradeoffs and `$project-goals` for outcomes when available. Routine changes with a clear answer need no interview or new document.
+
+- Apply confirmed rules only within their stated scope. Choose the smallest reversible solution that meets the outcome and constraints. For a consequential choice, name the relevant IDs, the tradeoff, and how you verified it.
+- If facts could change the choice, use `$empirical-research` and the [research protocol](research/README.md). Compare with current behavior and preserve the original criteria, failures, and limits of the evidence.
+- For an unresolved value conflict, use `$grill`. Ask one question with a recommendation and reason, then wait before deciding anything that depends on it. Do not reopen a choice the maintainer has already made.
+- Keep inferences and new targets as candidates. Only explicit maintainer confirmation changes an established principle, goal, priority, exception, or threshold. Preserve the previous wording, rationale, scope, and effective date. A passing experiment alone authorizes neither a policy change nor a rollout.
+
 ## What makes T3 Code special?
 
 We have over 500,000 users who love T3 Code. It's important we maintain the things they love as we continue to iterate on the product. Here's a brief list of the things we can never compromise on.
