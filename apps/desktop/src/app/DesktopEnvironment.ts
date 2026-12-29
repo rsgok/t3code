@@ -102,6 +102,11 @@ function resolveDesktopAppStageLabel(input: {
   return isNightlyDesktopVersion(input.appVersion) ? "Nightly" : "Beta";
 }
 
+// Keep the existing channel identifier for IPC and single-instance handoffs.
+export function desktopAppDisplayName(stageLabel: DesktopAppStageLabel): string {
+  return stageLabel === "Beta" ? APP_BASE_NAME : `${APP_BASE_NAME} (${stageLabel})`;
+}
+
 export function resolveDesktopAppBranding(input: {
   readonly isDevelopment: boolean;
   readonly appVersion: string;
@@ -110,7 +115,7 @@ export function resolveDesktopAppBranding(input: {
   return {
     baseName: APP_BASE_NAME,
     stageLabel,
-    displayName: `${APP_BASE_NAME} (${stageLabel})`,
+    displayName: desktopAppDisplayName(stageLabel),
   };
 }
 

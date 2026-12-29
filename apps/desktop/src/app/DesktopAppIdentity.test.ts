@@ -157,9 +157,16 @@ describe("DesktopAppIdentity", () => {
     ),
   );
 
-  it.effect.each([{ stage: "Beta", environment: {} }])(
-    "uses a valid native User-Agent product name for $stage",
-    ({ stage, environment }) => {
+  it.effect.each([
+    { displayName: "T3 Code", runtimeName: "T3 Code", environment: {} },
+    {
+      displayName: "T3 Code (Nightly)",
+      runtimeName: "T3 Code Nightly",
+      environment: { appVersion: "1.2.3-nightly.20261229.1" },
+    },
+  ])(
+    "uses the expected application and User-Agent names for $displayName",
+    ({ displayName, runtimeName: expectedRuntimeName, environment }) => {
       const calls: ElectronAppCalls = {
         setAboutPanelOptions: [],
         setDockIcon: [],
@@ -173,9 +180,9 @@ describe("DesktopAppIdentity", () => {
 
           const runtimeName = calls.setName[0];
           assert.isDefined(runtimeName);
-          assert.equal(runtimeName, `T3 Code ${stage}`);
+          assert.equal(runtimeName, expectedRuntimeName);
           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
+          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, displayName);
         }),
         { calls, environment },
       );
