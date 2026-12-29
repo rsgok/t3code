@@ -195,6 +195,10 @@
       // These workspace packages are private to this monorepo.
       "includeEntryExports": true,
     },
+    "packages/provider-minimax": {
+      // bridge/build.sh copies these modules into MiniMax's build tree under new names.
+      "entry": ["bridge/{build-plugin,commands,control,features,history,living-ui,runtime}.mjs!"],
+    },
     "packages/shared": {
       "includeEntryExports": true,
       // The HTML render generator bundles these entries by path.
