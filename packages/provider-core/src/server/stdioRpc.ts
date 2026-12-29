@@ -3,7 +3,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
+import * as Fiber from "effect/Fiber";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
@@ -43,11 +43,13 @@ export interface StdioRpcConnection<RpcFailure, Timeout> {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const STDOUT_CLOSE_DIAGNOSIS_TIMEOUT = Duration.millis(250);
 const TERMINATION_GRACE = Duration.seconds(1);
 const TERMINATION_POLL_INTERVAL = Duration.millis(20);
 
 interface PendingRequest<RpcFailure> {
   readonly operation: string;
+  readonly stderrLine: number;
   readonly deferred: Deferred.Deferred<unknown, RpcFailure>;
 }
 
@@ -155,10 +157,21 @@ const terminateChildProcess = Effect.fn("StdioRpc.terminateChildProcess")(functi
 });
 
 /** Shared transport for agents using id-tagged response frames and asynchronous events. */
-export function makeStdioRpc<RpcFailure, Timeout>(
+export function makeStdioRpc<RpcFailure, Timeout, ExitHint extends string = never>(
   name: string,
-  RpcFailure: new (fields: { operation: string; detail?: string; cause?: unknown }) => RpcFailure,
+  RpcFailure: new (fields: {
+    operation: string;
+    detail?: string;
+    exitHint?: ExitHint | undefined;
+    cause?: unknown;
+  }) => RpcFailure,
   Timeout: new (fields: { operation: string; timeoutMs: number }) => Timeout,
+  makeStderrDiagnostic?: () => {
+    readonly lastLine: number;
+    confirmThrough(line: number): void;
+    push(chunk: string): void;
+    finish(): ExitHint | undefined;
+  },
 ) {
   return Effect.fnUntraced(function* (options: StdioRpcSpawnOptions) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -283,6 +296,7 @@ export function makeStdioRpc<RpcFailure, Timeout>(
       }
     });
 
+    const stderrDiagnostic = makeStderrDiagnostic?.();
     const routeRecord =
       /* Protocol records and writes include streaming deltas; avoid a span per record. */
       Effect.fnUntraced(function* (record: StdioRpcRecord) {
@@ -291,6 +305,8 @@ export function makeStdioRpc<RpcFailure, Timeout>(
           if (pending !== undefined) {
             pendingRequests.delete(record["id"]);
             if (record["success"] === true) {
+              // Stdout can lag stderr. Only diagnostics seen before this request are obsolete.
+              stderrDiagnostic?.confirmThrough(pending.stderrLine);
               yield* Deferred.succeed(pending.deferred, record["data"]);
             } else {
               yield* Deferred.fail(
@@ -319,6 +335,21 @@ export function makeStdioRpc<RpcFailure, Timeout>(
             return Deferred.succeed(exitDeferred, Number(code));
           }),
       }),
+      Effect.forkIn(scope),
+    );
+
+    const stderrFiber = yield* child.stderr.pipe(
+      Stream.decodeText(),
+      Stream.runForEach((chunk) =>
+        Effect.suspend(() => {
+          stderrDiagnostic?.push(chunk);
+          return chunk.trim().length === 0
+            ? Effect.void
+            : // Log stderr length only; unbounded text may contain credentials or prompts.
+              Effect.logDebug(`${name} stderr`, { stderrLength: chunk.length });
+        }),
+      ),
+      Effect.ignore,
       Effect.forkIn(scope),
     );
 
@@ -356,41 +387,27 @@ export function makeStdioRpc<RpcFailure, Timeout>(
         onSuccess: Effect.fnUntraced(function* () {
           // Claim stdout-close diagnosis before waiting so broken stdin cannot replace the exit error.
           diagnosingStdoutClose = true;
-          const polled = yield* Deferred.poll(exitDeferred);
-          const maybeExitCode = Option.isSome(polled)
-            ? yield* polled.value.pipe(
-                Effect.asSome,
-                Effect.orElseSucceed(() => Option.none<number>()),
-              )
-            : yield* Deferred.await(exitDeferred).pipe(
-                Effect.timeoutOption(Duration.millis(250)),
-                // Stdout-close waits need wall time; TestClock would strand Stop-with-restart without an exit.
-                Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
-                Effect.orElseSucceed(() => Option.none<number>()),
-              );
+          // An extension can inherit stderr. Share the wall-clock deadline with the
+          // exit wait and keep the exit code even if the pipe never closes.
+          let exitCode: number | undefined;
+          yield* Deferred.await(exitDeferred).pipe(
+            Effect.tap((code) => {
+              exitCode = code;
+              return code === 0 || !stderrDiagnostic ? Effect.void : Fiber.await(stderrFiber);
+            }),
+            Effect.ignore,
+            Effect.timeoutOption(STDOUT_CLOSE_DIAGNOSIS_TIMEOUT),
+            Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          );
           return yield* failTransport(
             new RpcFailure({
               operation: "read",
-              detail: describeStdoutClosure(
-                name,
-                Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined,
-              ),
+              detail: describeStdoutClosure(name, exitCode),
+              exitHint: exitCode ? stderrDiagnostic?.finish() : undefined,
             }),
           );
         }),
       }),
-      Effect.forkIn(scope),
-    );
-
-    yield* child.stderr.pipe(
-      Stream.decodeText(),
-      Stream.runForEach((chunk) =>
-        chunk.trim().length === 0
-          ? Effect.void
-          : // Log stderr length only; unbounded text may contain credentials or prompts.
-            Effect.logDebug(`${name} stderr`, { stderrLength: chunk.length }),
-      ),
-      Effect.ignore,
       Effect.forkIn(scope),
     );
 
@@ -424,7 +441,7 @@ export function makeStdioRpc<RpcFailure, Timeout>(
       const id = `t3-${nextRequestId++}`;
       const deferred = yield* Deferred.make<unknown, RpcFailure>();
       const operation = String(record["type"] ?? "request");
-      pendingRequests.set(id, { operation, deferred });
+      pendingRequests.set(id, { operation, deferred, stderrLine: stderrDiagnostic?.lastLine ?? 0 });
       yield* send({ ...record, id }).pipe(
         Effect.tapError(() => Effect.sync(() => pendingRequests.delete(id))),
       );
