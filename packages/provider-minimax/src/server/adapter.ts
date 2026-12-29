@@ -33,6 +33,7 @@ import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -79,7 +80,7 @@ const isSnapshot = Schema.is(
   ),
 );
 const isHello = Schema.is(
-  Schema.Struct({ protocol: Schema.Literal(4), livingUi: Schema.optional(Schema.Boolean) }),
+  Schema.Struct({ protocol: Schema.Literal(5), livingUi: Schema.optional(Schema.Boolean) }),
 );
 const optionalText = Schema.optional(Schema.String);
 const Tool = Schema.Struct({
@@ -124,6 +125,7 @@ const Frame = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("usage"),
+    turnUsage: Schema.optional(TurnTokenUsage),
     turnId: Schema.String,
     usedTokens: Schema.Number,
     maxTokens: Schema.optional(Schema.Number),
@@ -857,6 +859,7 @@ export const makeMiniMaxAdapter = Effect.fn("makeMiniMaxAdapter")(function* (
           const { usedTokens, maxTokens, totalProcessedTokens } = frame;
           t.entity = {
             ...t.entity,
+            ...(frame.turnUsage ? { turnTokenUsage: frame.turnUsage } : {}),
             tokenUsage: {
               usedTokens,
               ...(maxTokens ? { maxTokens } : {}),

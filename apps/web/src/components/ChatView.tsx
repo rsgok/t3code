@@ -4328,6 +4328,8 @@ export default function ChatView(props: ChatViewProps) {
             >
               <ThreadWorkspaceMutationIdProvider workspace={threadWorkspace}>
                 <ThreadTimeline
+                  providerTurns={serverProjection?.providerTurns}
+                  turnPrices={serverConfig?.settings.usagePriceOverrides}
                   turnNavigationRef={turnNavigationRef}
                   pendingApprovals={pendingApprovals}
                   heldApprovalRequestIds={heldApprovalRequestIds}

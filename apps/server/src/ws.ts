@@ -93,7 +93,7 @@ import {
 } from "@t3tools/contracts/project";
 import { ProviderUploadFeedbackError } from "@t3tools/contracts/provider";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import { type MiniMaxControlInput, ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
 import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
 import {
@@ -4377,6 +4377,21 @@ const layerWsRpc = (
             subscribeChatGptHandoff(input, currentSessionId),
           [WS_METHODS.providerAuthCancel]: (input) => providerAuth.cancel(input, currentSessionId),
           [WS_METHODS.providerAuthRemoveMethod]: (input) => providerAuth.removeMethod(input),
+          [WS_METHODS.miniMaxControl]: Effect.fn("MiniMax.manage")(function* (
+            input: MiniMaxControlInput,
+          ) {
+            const instance = yield* providerInstances.getInstance(input.instanceId);
+            if (!instance?.enabled || !instance.miniMaxControl)
+              return yield* new ProviderSetupError({
+                instanceId: input.instanceId,
+                operation: input.action,
+                detail: "MiniMax Code is unavailable.",
+              });
+            const result = yield* instance.miniMaxControl(input);
+            if (input.action === "save" || input.action === "remove")
+              yield* providerRegistry.refreshInstance(input.instanceId);
+            return result;
+          }),
           [WS_METHODS.providerAuthLogout]: (input) => providerAuth.logout(input),
           [WS_METHODS.providerAuthSubscribe]: (input) =>
             providerAuth.subscribe(input, currentSessionId),

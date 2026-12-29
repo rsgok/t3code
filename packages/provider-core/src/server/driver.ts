@@ -45,7 +45,15 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModelsPending?: boolean;
   };
 
+import type {
+  MiniMaxControlInput,
+  MiniMaxControlResult,
+  ProviderSetupError,
+} from "@t3tools/contracts/providerSetup";
 export interface ProviderInstance {
+  readonly miniMaxControl?: (
+    input: MiniMaxControlInput,
+  ) => Effect.Effect<MiniMaxControlResult, ProviderSetupError>;
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
   readonly continuationIdentity: ProviderContinuationIdentity;

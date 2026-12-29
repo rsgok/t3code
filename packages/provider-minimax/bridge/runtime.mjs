@@ -8,6 +8,7 @@ import {
   selectModel,
   streamOutput,
 } from "./t3-features.mjs";
+import { control, failureHint } from "./t3-control.mjs";
 import { history, inWorkspace } from "./t3-history.mjs";
 import {
   quota,
@@ -124,7 +125,7 @@ async function open(request) {
     console.error(errorText(e));
     void shutdown();
   });
-  return { protocol: 4, version, livingUi: true };
+  return { protocol: 5, version, livingUi: true };
 }
 
 async function checkAccess(model, sessionId) {
@@ -268,10 +269,41 @@ function present(turn, event, nativeId = turn.id) {
   });
 }
 
+function summarizeTurn(rows, ids, context) {
+  const matching = (rows ?? []).filter((r) => r.turnId && ids.has(r.turnId));
+  if (!matching.length) return;
+  const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
+  const sum = (key) => matching.reduce((n, r) => n + count(r[key]), 0);
+  const cachedInputTokens = sum("cacheReadTokens"),
+    cacheCreationTokens = sum("cacheWriteTokens");
+  const costUsd = matching.every((r) => Number.isFinite(r.costUsd) && r.costUsd > 0)
+    ? matching.reduce((s, r) => s + r.costUsd, 0)
+    : undefined;
+  return {
+    usageScope: "main_agent",
+    usageStatus: "complete",
+    hasSubagents: false,
+    inputTokens: sum("inputTokens") + cachedInputTokens + cacheCreationTokens,
+    cachedInputTokens,
+    cacheCreationTokens,
+    outputTokens: matching.reduce(
+      (s, r) => s + Math.max(count(r.outputTokens), count(r.reasoningTokens)),
+      0,
+    ),
+    reasoningTokens: sum("reasoningTokens"),
+    models: [...new Set(matching.map((r) => r.model).filter(Boolean))],
+    costUsd,
+    contextComponents: (context.components ?? []).map((c) => ({
+      kind: String(c.kind),
+      tokens: count(c.tokens),
+    })),
+  };
+}
+
 async function usage(turn) {
-  const [snapshot, totals] = await Promise.all([
+  const [snapshot, ledger] = await Promise.all([
     api.getContextSnapshot(session.sessionId),
-    api.getSessionUsageSummary(session.sessionId),
+    api.getSessionUsage(session.sessionId).catch(() => undefined),
   ]);
   const n = snapshot?.contextUsage?.usedTokens;
   const max = snapshot?.contextUsage?.contextWindowTokens ?? snapshot?.model?.contextWindow;
@@ -281,7 +313,8 @@ async function usage(turn) {
       turnId: turn.id,
       usedTokens: n,
       maxTokens: max > 0 ? max : undefined,
-      totalProcessedTokens: totals?.totalTokens,
+      totalProcessedTokens: ledger?.summary?.totalTokens,
+      turnUsage: summarizeTurn(ledger?.rows, turn.usageIds, snapshot.contextUsage),
     });
 }
 
@@ -379,6 +412,7 @@ async function observe(event) {
     event.runSource !== "background-task-delivery"
   ) {
     turn.nativeId = event.turnId;
+    turn.usageIds.add(event.turnId);
     turn.goalIds.add(event.turnId);
   }
   if (
@@ -421,6 +455,7 @@ async function observe(event) {
   ) {
     clearTimeout(turn.handoffTimer);
     turn.nativeId = event.turnId;
+    turn.usageIds.add(event.turnId);
   }
   if (event.type !== "session.finish") return;
   const delivery = deliveries.get(event.turnId);
@@ -655,6 +690,7 @@ async function run(turn, request, model) {
   } catch (error) {
     terminal = { status: "failed", error: errorText(error) };
   } finally {
+    if (terminal?.error) terminal.error = failureHint(terminal.error) ?? terminal.error;
     turn.finishing = true;
     for (const state of turn.outputs?.values() ?? []) clearTimeout(state.timer);
     await Promise.allSettled(turn.sides);
@@ -672,7 +708,7 @@ async function run(turn, request, model) {
         ? { historyTurnId: turn.nativeId }
         : {}),
       ...(turn.failure
-        ? { status: "failed", error: turn.failure }
+        ? { status: "failed", error: failureHint(turn.failure) ?? turn.failure }
         : turn.stopped
           ? { status: "cancelled" }
           : terminal),
@@ -731,6 +767,7 @@ async function command(req) {
         model,
         id: req.turnId,
         nativeId: req.turnId,
+        usageIds: new Set([req.turnId]),
         livingUi: req.livingUi === true,
       };
       void run(active, req, model);
@@ -781,6 +818,7 @@ const single = [
   "--inspect",
   "--inspect-usage",
   "--skills",
+  "--control",
   "--generate",
 ].includes(inspectMode);
 const lines = single
@@ -795,7 +833,11 @@ lines?.on("line", (line) => {
       try {
         send({ ...reply, success: true, data: await command(req) });
       } catch (error) {
-        send({ ...reply, success: false, error: errorText(error) });
+        send({
+          ...reply,
+          success: false,
+          error: failureHint(errorText(error)) ?? errorText(error),
+        });
       }
     })
     .catch(shutdown);
@@ -830,10 +872,11 @@ async function once() {
       await api.getAccountStatus(undefined, { includeMembership: true, forceRefresh: true }),
     );
   if (inspectMode === "--skills") return discoverSkills(api, workspace);
-  if (inspectMode === "--generate") {
+  if (inspectMode === "--generate" || inspectMode === "--control") {
     let body = "";
     process.stdin.setEncoding("utf8");
     for await (const chunk of process.stdin) body += chunk;
+    if (inspectMode === "--control") return control(api, JSON.parse(body));
     return generateText(api, workspace, complete, JSON.parse(body), checkAccess);
   }
   return inspectRuntime(api, version, inspectMode === "--inspect-usage");

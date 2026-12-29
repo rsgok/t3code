@@ -7,11 +7,25 @@ export const t3Plugin = {
     build.onLoad(
       {
         filter:
-          /\/(llm-retry|embedded-host|bash-runner|runtime-session-composition|background-task\/service|local-turn-tool-catalog|local-turn-tool-ptc-policy)\.ts$/,
+          /\/(llm-retry|mcp\/initialize|local-mcp\.service|embedded-host|bash-runner|runtime-session-composition|background-task\/service|local-turn-tool-catalog|local-turn-tool-ptc-policy)\.ts$/,
       },
       async ({ path }) => {
         let edits;
-        if (path.endsWith("/agent-core/src/pi-turn-runner/llm-retry.ts")) {
+        if (path.endsWith("/local-runtime-v2/src/service/mcp/initialize.ts")) {
+          edits = [
+            [
+              "  const unbind = options.bindRuntime?.(capability);",
+              "  globalThis.__t3McpControl = service;\n  const unbind = options.bindRuntime?.(capability);",
+            ],
+          ];
+        } else if (path.endsWith("/service/mcp/runtime/local-mcp.service.ts")) {
+          edits = [
+            [
+              "return { success: true, toolCount: tools.length };",
+              "return { success: true, toolCount: tools.length, tools: tools.map(t=>t.name) };",
+            ],
+          ];
+        } else if (path.endsWith("/agent-core/src/pi-turn-runner/llm-retry.ts")) {
           // Keep retries inside the model's pre-commit boundary. Never replay a whole turn.
           edits = [
             [

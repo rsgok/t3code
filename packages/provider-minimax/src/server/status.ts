@@ -61,6 +61,20 @@ const snapshot = Effect.fn("MiniMax.snapshot")(function* (
       : info?.managed || info?.status === "ready"
         ? "authenticated"
         : "unknown";
+  const selected = info?.models.find((m) => m.selected);
+  const describe = (m: typeof MiniMaxModel.Type) => {
+    const [provider, ...parts] = m.slug.split("/");
+    const id = parts.join("/");
+    const label = m.name === id ? id : m.name + " (" + id + ")";
+    const route = provider?.startsWith("custom_provider:")
+      ? provider.slice("custom_provider:".length) + " · Custom API"
+      : provider === "minimax"
+        ? "MiniMax account"
+        : provider === "minimax_api"
+          ? "MiniMax API"
+          : provider;
+    return label + " · " + route;
+  };
   const label =
     auth === "unauthenticated"
       ? "Sign in required"
@@ -121,10 +135,16 @@ const snapshot = Effect.fn("MiniMax.snapshot")(function* (
     },
     models: providerModelsFromSettings(
       [
-        { slug: "default", name: "MiniMax Code default", isCustom: false, capabilities },
+        {
+          slug: "default",
+          name: selected ? "Default · " + describe(selected) : "MiniMax Code default",
+          isCustom: false,
+          capabilities: selected ? modelCapabilities(selected) : capabilities,
+        },
         ...(info?.models ?? []).map((m) => ({
           slug: m.slug,
-          name: m.name,
+          name: describe(m),
+          // T3 reserves isCustom for local overrides. Native custom routes are discovered models.
           isCustom: false,
           capabilities: modelCapabilities(m),
         })),
@@ -179,7 +199,7 @@ export const checkMiniMaxProviderStatus = Effect.fn("MiniMax.check")(function* (
       settings.binaryPath,
       ChildProcess.make(cmd.command, cmd.args, { env, extendEnv: false, shell: cmd.shell }),
     );
-    return result.code === 0 && /^t3-mcode 4\b/.test(result.stdout);
+    return result.code === 0 && /^t3-mcode 5\b/.test(result.stdout);
   }).pipe(
     Effect.scoped,
     Effect.timeout(5000),

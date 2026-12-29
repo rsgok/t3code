@@ -310,7 +310,25 @@ export async function executeCommand(cmd, ctx) {
         (snap.contextUsage?.usedTokens ?? "—") +
         " / " +
         (snap.contextUsage?.contextWindowTokens ?? snap.model?.contextWindow ?? "—") +
-        " tokens"
+        " tokens" +
+        (snap.contextUsage?.components ?? [])
+          .map((c) => {
+            const fraction = Math.min(
+              1,
+              Math.max(0, c.tokens / Math.max(snap.contextUsage.usedTokens, 1)),
+            );
+            return (
+              "\n\n" +
+              c.kind +
+              " · " +
+              c.tokens +
+              " \u0060" +
+              "█".repeat(Math.round(fraction * 16)) +
+              "░".repeat(16 - Math.round(fraction * 16)) +
+              "\u0060"
+            );
+          })
+          .join("")
       );
     }
     case "compact": {

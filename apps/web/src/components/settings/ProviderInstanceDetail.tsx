@@ -1,3 +1,4 @@
+import { MiniMaxConnections } from "./MiniMaxConnections";
 import { usageAccessReadsSentence } from "@t3tools/client-runtime/state/usage-access";
 import {
   readInstanceCustomModels,
@@ -657,6 +658,13 @@ export function ProviderInstanceDetail({
         ) : null}
       </SettingsSection>
 
+      {enabled && instance.driver === "minimax" && !readOnly && !removalDenial ? (
+        <MiniMaxConnections
+          key={environmentId + ":" + instanceId}
+          environmentId={environmentId}
+          instanceId={instanceId}
+        />
+      ) : null}
       <SettingsSection title={gt`Launch settings`} {...inertWhenReadOnly}>
         {managedRuntime ??
           (driverOption ? (

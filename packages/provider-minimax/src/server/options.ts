@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 
 export const MiniMaxModel = Schema.Struct({
   slug: Schema.NonEmptyString,
+  selected: Schema.optional(Schema.Boolean),
   name: Schema.NonEmptyString,
   effort: Schema.optional(Schema.String),
   efforts: Schema.optional(Schema.Array(Schema.String)),

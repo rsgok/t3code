@@ -14,6 +14,47 @@ export const ProviderSetupInput = Schema.Struct({
 });
 export type ProviderSetupInput = typeof ProviderSetupInput.Type;
 
+export const MiniMaxControlInput = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  action: Schema.Literals(["list", "save", "remove", "test", "toggleMcp", "testMcp"]),
+  id: Schema.optional(Schema.String),
+  revision: Schema.optional(Schema.String),
+  name: Schema.optional(Schema.String),
+  baseUrl: Schema.optional(Schema.String),
+  format: Schema.optional(Schema.String),
+  models: Schema.optional(Schema.Array(Schema.String)),
+  apiKey: Schema.optional(Schema.String),
+  enabled: Schema.optional(Schema.Boolean),
+});
+export type MiniMaxControlInput = typeof MiniMaxControlInput.Type;
+
+export const MiniMaxControlResult = Schema.Struct({
+  notice: Schema.optional(Schema.String),
+  providers: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      name: Schema.String,
+      baseUrl: Schema.String,
+      format: Schema.optional(Schema.String),
+      revision: Schema.optional(Schema.String),
+      models: Schema.Array(Schema.String),
+      readOnly: Schema.Boolean,
+      hasKey: Schema.Boolean,
+    }),
+  ),
+  servers: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      enabled: Schema.Boolean,
+      editable: Schema.Boolean,
+      status: Schema.String,
+      tools: Schema.Array(Schema.String),
+      error: Schema.optional(Schema.String),
+    }),
+  ),
+});
+export type MiniMaxControlResult = typeof MiniMaxControlResult.Type;
+
 const SetupOperationId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
 // Environments supply these and clients open them, so a `javascript:` URL would run as the client.
 export const SignInUrl = TrimmedNonEmptyString.check(

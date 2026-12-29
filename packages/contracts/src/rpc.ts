@@ -73,6 +73,8 @@ import {
   ProviderInstallCancelInput,
   ProviderInstallState,
   ProviderSetupError,
+  MiniMaxControlInput,
+  MiniMaxControlResult,
   ProviderSetupInput,
 } from "./providerSetup.ts";
 
@@ -596,6 +598,7 @@ export const WS_METHODS = {
   providerAuthRespond: "provider.auth.respond",
   providerAuthCancel: "provider.auth.cancel",
   providerAuthRemoveMethod: "provider.auth.removeMethod",
+  miniMaxControl: "provider.minimax.control",
   providerAuthLogout: "provider.auth.logout",
   providerAuthSubscribe: "provider.auth.subscribe",
   providerInstallStart: "provider.install.start",
@@ -967,6 +970,12 @@ const WsProviderAuthCancelRpc = Rpc.make(WS_METHODS.providerAuthCancel, {
 const WsProviderAuthRemoveMethodRpc = Rpc.make(WS_METHODS.providerAuthRemoveMethod, {
   payload: ProviderAuthRemoveMethodInput,
   success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsMiniMaxControlRpc = Rpc.make(WS_METHODS.miniMaxControl, {
+  payload: MiniMaxControlInput,
+  success: MiniMaxControlResult,
   error: ProviderSetupRpcError,
 });
 
@@ -2844,6 +2853,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderAuthRespondRpc,
   WsProviderAuthCancelRpc,
   WsProviderAuthRemoveMethodRpc,
+  WsMiniMaxControlRpc,
   WsProviderAuthLogoutRpc,
   WsProviderAuthSubscribeRpc,
   WsProviderInstallStartRpc,

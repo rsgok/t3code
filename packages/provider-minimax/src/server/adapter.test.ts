@@ -18,14 +18,14 @@ const validEvent = Schema.is(ProviderAdapterEvent);
 // Send the first delta before acknowledging a prompt, exercising the response/event race.
 const source = String.raw`
 import {createInterface} from "node:readline";
-if(process.argv[2]==="--inspect"){console.log(JSON.stringify({version:"0.8.5",managed:false,status:"ready",models:[{name:"Local",slug:"local/test"}],windows:[]}));process.exit(0);}
-if(process.argv[2]==="--version"){console.log("t3-mcode 4");process.exit(0);}
+if(process.argv[2]==="--inspect"){console.log(JSON.stringify({version:"0.8.5",managed:false,status:"ready",models:[{name:"Local",slug:"local/test"},{name:"Relay",slug:"custom_provider:gateway/test",selected:true}],windows:[]}));process.exit(0);}
+if(process.argv[2]==="--version"){console.log("t3-mcode 5");process.exit(0);}
 const send = value => console.log(JSON.stringify(value));
 for await(const line of createInterface({input:process.stdin})){
  const r=JSON.parse(line);
  const reply=data=>send({id:r.id,type:"response",success:true,data});
  const frame=(type,fields)=>send({turnId:r.turnId,type,...fields});
- if(r.type==="open"&&r.mode==="approval-required")reply({protocol:4,livingUi:true});
+ if(r.type==="open"&&r.mode==="approval-required")reply({protocol:5,livingUi:true});
  else if(r.type==="snapshot"&&r.sessionId==="native-session")reply([{role:"user",text:"initial",id:"input",time:123}]);
  else if(r.type==="rewind"&&r.sessionId==="native-session"&&r.start===true&&!r.turnId)reply([]);
  else if(r.type==="fork"&&r.sessionId==="native-session"&&r.turnId==="turn_goal_done")reply("new-fork");
@@ -52,7 +52,7 @@ for await(const line of createInterface({input:process.stdin})){
    }
    if(r.text==="question")frame("request",{requestId:"color",steps:[{id:"choice",selectionMode:1,question:"Pick colors",options:[{label:"Blue"},{label:"Red"}]}]});
    if(r.text==="plan"&&r.plan){
-     frame("usage",{usedTokens:43,maxTokens:512000,totalProcessedTokens:600});
+     frame("usage",{usedTokens:43,maxTokens:512000,totalProcessedTokens:600,turnUsage:{usageScope:"main_agent",usageStatus:"complete",hasSubagents:false,inputTokens:45,cachedInputTokens:12,outputTokens:10,costUsd:0.002,contextComponents:[{kind:"TOOLS",tokens:17}]}});
      frame("terminal",{status:"succeeded",plan:"# Design"});
    }
    if(r.text==="worker"){
@@ -100,6 +100,10 @@ const open = Effect.fn("MiniMaxTest.open")(function* () {
   const status = yield* checkMiniMaxProviderStatus(settings, env);
   assert.equal(status.status, "ready");
   assert.ok(status.models.some((m) => m.slug === "local/test"));
+  const route = status.models.find((m) => m.slug === "custom_provider:gateway/test");
+  assert.equal(route?.isCustom, false);
+  assert.equal(route?.name, "Relay (test) · gateway · Custom API");
+  assert.include(status.models.find((m) => m.slug === "default")?.name ?? "", "gateway");
   const adapter = yield* makeMiniMaxAdapter(ProviderInstanceId.make("minimax"), settings, env);
   return yield* Harness.open(adapter, {
     cwd: directory,
@@ -165,6 +169,10 @@ it.live("projects a plan and separates window use from cumulative tokens", () =>
     const h = yield* open();
     const t = yield* h.ensureThread();
     yield* t.turn("plan", { runtimePolicy: { interactionMode: "plan" } });
+    const counters = h.eventsOf("provider_turn.updated").at(-1)?.providerTurn.turnTokenUsage;
+    assert.equal(counters?.contextComponents?.[0]?.tokens, 17);
+    assert.equal(counters?.costUsd, 0.002);
+    assert.equal(counters?.cachedInputTokens, 12);
     const plan = h.eventsOf("plan.updated")[0]?.plan;
     assert.isTrue(plan?.kind === "proposed_plan" && plan.markdown === "# Design");
     assert.equal(
@@ -343,5 +351,34 @@ it.live("shows the proposed plan before review and returns custom feedback to th
     assert.equal((yield* turn.awaitTerminal()).status, "completed");
     assert.equal(h.eventsOf("plan.updated").length, 1);
     assert.isTrue(h.events().every((e) => validEvent(e)));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("silently omits limits when the account has no active Token Plan", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const binaryPath = writeFakeCli({
+      directory,
+      name: "t3-mcode",
+      source: `
+ if(process.argv[2]==="--version")console.log("t3-mcode 5");
+ else if(process.argv[2]==="--inspect-usage")console.log(JSON.stringify({version:"0.8.5",managed:true,status:"ready",source:"token-plan",quota:"not-subscribed",models:[],windows:[]}));
+ else process.exit(1);`,
+    });
+    const result = yield* checkMiniMaxProviderStatus(
+      {
+        enabled: true,
+        autoPermissions: false,
+        bunny: false,
+        memory: false,
+        binaryPath,
+        customModels: [],
+      },
+      yield* HostProcess.Environment,
+      Effect.succeed(true),
+    );
+    assert.equal(result.status, "ready");
+    assert.deepStrictEqual(result.usageLimits?.unavailable, { reason: "unsupported" });
+    assert.isEmpty(result.usageLimits?.windows ?? []);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

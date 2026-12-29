@@ -1,3 +1,4 @@
+import { makeMiniMaxControl } from "./control.ts";
 import { makeTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { MiniMaxSettings } from "../settings.ts";
@@ -163,6 +164,7 @@ export const MiniMaxDriver: ProviderDriver<MiniMaxSettings, MiniMaxDriverEnv, Mi
                 slashCommandsPending: false,
               })),
             ),
+      miniMaxControl: yield* makeMiniMaxControl(effectiveConfig.binaryPath, processEnv),
       textGeneration: yield* makeTextGeneration(effectiveConfig.binaryPath, processEnv),
     } satisfies ProviderInstance;
   }),

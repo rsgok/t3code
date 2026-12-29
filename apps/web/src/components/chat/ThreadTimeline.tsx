@@ -1,3 +1,5 @@
+import { TurnUsageContext, type TurnPrices } from "./TurnUsage";
+import type { OrchestrationV2ProviderTurn } from "@t3tools/contracts/orchestrationV2";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { type ComponentProps, useLayoutEffect } from "react";
 import { useIncrementalTimelineEntries } from "../../hooks/useIncrementalTimelineEntries";
@@ -26,6 +28,8 @@ export function ThreadTimeline({
   activeThreadKey,
   syncing,
   detailLoading,
+  providerTurns,
+  turnPrices,
   ...timelineProps
 }: Omit<ComponentProps<typeof MessagesTimeline>, "timelineEntries"> & {
   /** Null until the thread's detail may load; see resolveThreadDetailRef. */
@@ -35,10 +39,18 @@ export function ThreadTimeline({
   /** A local draft's optimistic rows; null for a server thread. */
   draftEntries: ReadonlyArray<TimelineEntry> | null;
   activeThreadKey: string | null;
+  providerTurns?: readonly OrchestrationV2ProviderTurn[] | undefined;
+  turnPrices?: TurnPrices | undefined;
   syncing: boolean;
   detailLoading: boolean;
 }) {
   const visibleTurnItems = useTimelineVisibleTurnItems(threadDetailRef);
+  const usageContext = (() => {
+    const turns = new Map<string, OrchestrationV2ProviderTurn>();
+    for (const t of providerTurns ?? [])
+      if (t.turnTokenUsage?.contextComponents) turns.set(t.id, t);
+    return turns.size ? { turns, prices: turnPrices ?? {} } : null;
+  })();
   const nodes = useThreadNodes(threadDetailRef);
   const remembered = peekRememberedThreadTimeline<ReadonlyArray<TimelineEntry>>(activeThreadKey);
   const serverEntries = useIncrementalTimelineEntries(
@@ -66,7 +78,9 @@ export function ThreadTimeline({
   }, [activeThreadKey, detailLoading, entries]);
   return (
     <FileLinkOpenerContext value={openFileLinkFromChat}>
-      <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
+      <TurnUsageContext value={usageContext}>
+        <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
+      </TurnUsageContext>
     </FileLinkOpenerContext>
   );
 }

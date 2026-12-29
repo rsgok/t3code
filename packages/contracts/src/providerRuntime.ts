@@ -55,6 +55,10 @@ export type ThreadTokenUsageSnapshot = typeof ThreadTokenUsageSnapshot.Type;
 
 // Input includes cache reads/writes; output includes the optional reasoningTokens subset.
 const TurnTokenUsageCommonFields = {
+  costUsd: Schema.optional(Schema.Number),
+  contextComponents: Schema.optional(
+    Schema.Array(Schema.Struct({ kind: Schema.String, tokens: NonNegativeInt })),
+  ),
   usageScope: Schema.Literal("main_agent"),
   cachedInputTokens: Schema.optional(NonNegativeInt),
   cacheCreationTokens: Schema.optional(NonNegativeInt),
